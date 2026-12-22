@@ -4,6 +4,8 @@ function RagAssistant({ user, notify }) {
   const { L } = useLang();
   const [statusData, setStatusData] = useState(null);
   const [statusLoading, setStatusLoading] = useState(true);
+  const [providers, setProviders] = useState([]);
+  const [selectedProvider, setSelectedProvider] = useState('auto');
   const [machines, setMachines] = useState([]);
   const [selectedMachine, setSelectedMachine] = useState('');
   const [documents, setDocuments] = useState([]);
@@ -34,6 +36,7 @@ function RagAssistant({ user, notify }) {
       const { ok, data } = await apiJson(url);
       if (ok && data) {
         setStatusData(data);
+        if (Array.isArray(data.providers)) setProviders(data.providers);
         if (Array.isArray(data.health?.available_machines) && data.health.available_machines.length > 0) {
           setMachines(data.health.available_machines);
         }
@@ -80,6 +83,7 @@ function RagAssistant({ user, notify }) {
         body: JSON.stringify({
           message: text,
           machine_name: selectedMachine || null,
+          provider: selectedProvider || 'auto',
           chat_history: historyToSend,
         }),
       });
@@ -96,6 +100,9 @@ function RagAssistant({ user, notify }) {
           content: data.answer || '',
           citations: Array.isArray(data.citations) ? data.citations : [],
           is_fallback: Boolean(data.is_fallback),
+          provider_used: data.provider_used || 'local_mysql',
+          quota_exceeded: Boolean(data.quota_exceeded),
+          notice: data.notice || null,
         },
       ]);
     } catch (err) {
@@ -231,10 +238,20 @@ function RagAssistant({ user, notify }) {
         <div className="card card-pad" style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 12, minWidth: 0, gridColumn: 'span 1' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <h3 style={{ margin: 0, fontSize: 15 }}>{L('المحادثة الفنية المباشرة', 'Live Technical Chat')}</h3>
-            <select className="erp-input" style={{ maxWidth: 240 }} value={selectedMachine} onChange={e => setSelectedMachine(e.target.value)}>
-              <option value="">{L('كل الماكينات والكتالوجات', 'All Machines & Manuals')}</option>
-              {machines.map(m => <option key={m} value={m}>{m}</option>)}
-            </select>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+              <select className="erp-input" style={{ maxWidth: 230 }} value={selectedProvider} onChange={e => setSelectedProvider(e.target.value)}>
+                <option value="auto">{L('الموديل: تلقائي (Auto)', 'Model: Auto')}</option>
+                {providers.map(p => (
+                  <option key={p.id} value={p.id}>
+                    {p.label}{!p.configured ? L(' (غير مفعّل)', ' (Not set)') : ''}
+                  </option>
+                ))}
+              </select>
+              <select className="erp-input" style={{ maxWidth: 220 }} value={selectedMachine} onChange={e => setSelectedMachine(e.target.value)}>
+                <option value="">{L('كل الماكينات والكتالوجات', 'All Machines & Manuals')}</option>
+                {machines.map(m => <option key={m} value={m}>{m}</option>)}
+              </select>
+            </div>
           </div>
 
           <div style={{ minHeight: 320, maxHeight: 460, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 10, padding: 12, background: 'var(--stone-50)', border: '1px solid var(--stone-200)', borderRadius: 12 }}>
@@ -250,7 +267,17 @@ function RagAssistant({ user, notify }) {
               const isUser = msg.role === 'user';
               return (
                 <div key={idx} style={{ alignSelf: isUser ? 'flex-start' : 'flex-end', maxWidth: '88%', background: isUser ? 'var(--noir-950)' : '#fff', color: isUser ? '#f5f1ea' : 'var(--noir-900)', border: isUser ? 'none' : '1px solid var(--stone-200)', borderRadius: 12, padding: '10px 14px', fontSize: 13, whiteSpace: 'pre-wrap', lineHeight: 1.6 }}>
+                  {!isUser && msg.notice && (
+                    <div style={{ marginBottom: 8, padding: '6px 10px', borderRadius: 8, background: msg.quota_exceeded ? 'var(--rose-light)' : 'var(--amber-light)', color: msg.quota_exceeded ? 'var(--rose-dark)' : 'var(--amber-dark)', fontSize: 11, fontWeight: 700 }}>
+                      {msg.notice}
+                    </div>
+                  )}
                   <div>{msg.content}</div>
+                  {!isUser && msg.provider_used && (
+                    <div style={{ marginTop: 6, fontSize: 10, color: 'var(--stone-400)', fontWeight: 600 }}>
+                      {L('المزوّد:', 'Provider:')} {msg.provider_used}
+                    </div>
+                  )}
                   {!isUser && Array.isArray(msg.citations) && msg.citations.length > 0 && (
                     <div style={{ marginTop: 8, paddingTop: 8, borderTop: '1px solid var(--stone-200)', fontSize: 11, color: 'var(--stone-500)' }}>
                       <strong>{L('المصادر:', 'Sources:')}</strong>

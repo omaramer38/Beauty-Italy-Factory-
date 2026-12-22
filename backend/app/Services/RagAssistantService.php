@@ -226,13 +226,38 @@ class RagAssistantService
         return ['ok' => true, 'status' => 200, 'data' => ['documents' => $docs]];
     }
 
-    public function chat(string $message, ?string $machineName = null, array $chatHistory = []): array
+    public function getProviders(): array
+    {
+        $geminiConfigured = trim((string) config('services.rag_assistant.gemini_api_key', '')) !== '';
+        $groqConfigured = trim((string) config('services.rag_assistant.groq_api_key', '')) !== '';
+
+        return [
+            [
+                'id' => 'gemini',
+                'label' => 'Google Gemini (' . config('services.rag_assistant.gemini_model', 'gemini-2.5-flash') . ')',
+                'configured' => $geminiConfigured,
+            ],
+            [
+                'id' => 'groq',
+                'label' => 'Groq (' . config('services.rag_assistant.groq_model', 'llama-3.3-70b-versatile') . ')',
+                'configured' => $groqConfigured,
+            ],
+            [
+                'id' => 'local_mysql',
+                'label' => 'MySQL Search (Zero-Limit)',
+                'configured' => $this->hasLocalTables(),
+            ],
+        ];
+    }
+
+    public function chat(string $message, ?string $machineName = null, array $chatHistory = [], ?string $provider = null): array
     {
         $cleanMessage = mb_substr(trim($message), 0, 2000);
         $cleanMachine = $machineName ? mb_substr(trim($machineName), 0, 150) : null;
+        $selectedProvider = strtolower(trim((string) ($provider ?: 'auto')));
 
-        // 1) Try external Ollama RAG if configured
-        if ($this->isExternalConfigured()) {
+        // 1) Try external Ollama RAG if explicitly requested or configured as default
+        if ($selectedProvider === 'external_ollama' || ($selectedProvider === 'auto' && $this->isExternalConfigured())) {
             $cleanHistory = [];
             foreach (array_slice($chatHistory, -10) as $turn) {
                 if (!is_array($turn)) {
@@ -252,15 +277,256 @@ class RagAssistantService
                     'chat_history' => $cleanHistory,
                 ]);
                 if ($res->successful()) {
-                    return ['ok' => true, 'status' => 200, 'data' => $res->json(), 'mode' => 'external_ollama'];
+                    return ['ok' => true, 'status' => 200, 'data' => $res->json(), 'mode' => 'external_ollama', 'provider_used' => 'external_ollama', 'quota_exceeded' => false];
                 }
             } catch (ConnectionException|Throwable) {
-                // Transparently fall back to built-in MySQL Knowledge Base
+                // Fall through to MySQL RAG + free LLM providers
             }
         }
 
-        // 2) Built-in Zero-Limit MySQL Knowledge Base Search (Hostinger Unlimited)
-        return $this->searchLocalKnowledgeBase($cleanMessage, $cleanMachine);
+        // 2) Retrieve matching manual passages from Hostinger MySQL (zero cost, zero limits)
+        $localResult = $this->searchLocalKnowledgeBase($cleanMessage, $cleanMachine);
+        $localData = $localResult['data'] ?? [];
+        $sources = $localData['sources'] ?? [];
+        $isArabic = ($localData['detected_language'] ?? 'ar') === 'ar';
+        $hasContext = !empty($sources) && empty($localData['is_fallback']);
+
+        // If user explicitly picked pure MySQL Search, return immediately
+        if ($selectedProvider === 'local_mysql') {
+            $localResult['provider_used'] = 'local_mysql';
+            $localResult['quota_exceeded'] = false;
+
+            return $localResult;
+        }
+
+        // Resolve which LLM provider to call
+        $geminiKey = trim((string) config('services.rag_assistant.gemini_api_key', ''));
+        $groqKey = trim((string) config('services.rag_assistant.groq_api_key', ''));
+
+        $target = $selectedProvider;
+        if ($target === 'auto') {
+            if ($geminiKey !== '') {
+                $target = 'gemini';
+            } elseif ($groqKey !== '') {
+                $target = 'groq';
+            } else {
+                $localResult['provider_used'] = 'local_mysql';
+                $localResult['quota_exceeded'] = false;
+
+                return $localResult;
+            }
+        }
+
+        $contextBlock = $hasContext ? (string) ($localData['answer'] ?? '') : '';
+        $systemPrompt = $isArabic
+            ? "أنت مساعد فني ذكي لمصنع بيوتي إيطالي لمستحضرات التجميل. أجب باللغة العربية بوضوح واختصار. اعتمد على مقاطع الكتالوج المرفقة أدناه إن وُجدت، ولا تخترع أرقاماً أو أعطالاً غير موجودة في المرجع."
+            : "You are a technical assistant for Beauty Italy Cosmetics Factory. Answer concisely in English. Rely strictly on the attached manual excerpts when provided and do not invent specs or fault codes.";
+
+        $userPrompt = $hasContext
+            ? "Context from factory manuals:\n{$contextBlock}\n\nQuestion: {$cleanMessage}"
+            : $cleanMessage;
+
+        if ($target === 'gemini') {
+            if ($geminiKey === '') {
+                return [
+                    'ok' => true,
+                    'status' => 200,
+                    'provider_used' => 'local_mysql',
+                    'quota_exceeded' => false,
+                    'notice' => $isArabic ? 'مفتاح GEMINI_API_KEY غير مضاف في backend/.env — تم عرض نتيجة بحث MySQL.' : 'GEMINI_API_KEY is not configured in backend/.env — showing MySQL search results.',
+                    'data' => $localData,
+                ];
+            }
+
+            $llm = $this->callGemini($geminiKey, $systemPrompt, $userPrompt, $isArabic);
+            if ($llm['ok']) {
+                return [
+                    'ok' => true,
+                    'status' => 200,
+                    'provider_used' => 'gemini',
+                    'quota_exceeded' => false,
+                    'data' => [
+                        'answer' => $llm['text'],
+                        'detected_language' => $isArabic ? 'ar' : 'en',
+                        'is_fallback' => !$hasContext,
+                        'sources' => $sources,
+                    ],
+                ];
+            }
+
+            return [
+                'ok' => true,
+                'status' => 200,
+                'provider_used' => 'local_mysql',
+                'quota_exceeded' => (bool) ($llm['quota_exceeded'] ?? false),
+                'failed_provider' => 'gemini',
+                'notice' => $llm['error'],
+                'data' => $localData,
+            ];
+        }
+
+        if ($target === 'groq') {
+            if ($groqKey === '') {
+                return [
+                    'ok' => true,
+                    'status' => 200,
+                    'provider_used' => 'local_mysql',
+                    'quota_exceeded' => false,
+                    'notice' => $isArabic ? 'مفتاح GROQ_API_KEY غير مضاف في backend/.env — تم عرض نتيجة بحث MySQL.' : 'GROQ_API_KEY is not configured in backend/.env — showing MySQL search results.',
+                    'data' => $localData,
+                ];
+            }
+
+            $llm = $this->callGroq($groqKey, $systemPrompt, $userPrompt, $isArabic);
+            if ($llm['ok']) {
+                return [
+                    'ok' => true,
+                    'status' => 200,
+                    'provider_used' => 'groq',
+                    'quota_exceeded' => false,
+                    'data' => [
+                        'answer' => $llm['text'],
+                        'detected_language' => $isArabic ? 'ar' : 'en',
+                        'is_fallback' => !$hasContext,
+                        'sources' => $sources,
+                    ],
+                ];
+            }
+
+            return [
+                'ok' => true,
+                'status' => 200,
+                'provider_used' => 'local_mysql',
+                'quota_exceeded' => (bool) ($llm['quota_exceeded'] ?? false),
+                'failed_provider' => 'groq',
+                'notice' => $llm['error'],
+                'data' => $localData,
+            ];
+        }
+
+        $localResult['provider_used'] = 'local_mysql';
+        $localResult['quota_exceeded'] = false;
+
+        return $localResult;
+    }
+
+    private function callGemini(string $apiKey, string $systemPrompt, string $userPrompt, bool $isArabic): array
+    {
+        $model = (string) config('services.rag_assistant.gemini_model', 'gemini-2.5-flash');
+        $url = "https://generativelanguage.googleapis.com/v1beta/models/{$model}:generateContent?key=" . rawurlencode($apiKey);
+
+        try {
+            $res = Http::acceptJson()
+                ->asJson()
+                ->connectTimeout(5)
+                ->timeout(25)
+                ->post($url, [
+                    'system_instruction' => [
+                        'parts' => [['text' => $systemPrompt]],
+                    ],
+                    'contents' => [
+                        ['role' => 'user', 'parts' => [['text' => $userPrompt]]],
+                    ],
+                    'generationConfig' => [
+                        'temperature' => 0.2,
+                    ],
+                ]);
+
+            if ($res->status() === 429) {
+                return [
+                    'ok' => false,
+                    'quota_exceeded' => true,
+                    'error' => $isArabic
+                        ? '⚠ الليميت المجاني لـ Google Gemini خلص النهارده — اختار Groq أو MySQL Search من القائمة فوق!'
+                        : '⚠ Google Gemini free quota exceeded — switch to Groq or MySQL Search above!',
+                ];
+            }
+
+            if (!$res->successful()) {
+                return [
+                    'ok' => false,
+                    'quota_exceeded' => false,
+                    'error' => $isArabic
+                        ? "تعذر الاتصال بـ Gemini (HTTP {$res->status()}) — تم عرض نتيجة بحث MySQL."
+                        : "Gemini request failed (HTTP {$res->status()}) — showing MySQL search results.",
+                ];
+            }
+
+            $text = trim((string) data_get($res->json(), 'candidates.0.content.parts.0.text', ''));
+            if ($text === '') {
+                return [
+                    'ok' => false,
+                    'quota_exceeded' => false,
+                    'error' => $isArabic ? 'لم يرجع Gemini نصاً — تم عرض نتيجة بحث MySQL.' : 'Gemini returned an empty response — showing MySQL search results.',
+                ];
+            }
+
+            return ['ok' => true, 'text' => $text];
+        } catch (Throwable) {
+            return [
+                'ok' => false,
+                'quota_exceeded' => false,
+                'error' => $isArabic ? 'انتهت مهلة الاتصال بـ Gemini — تم عرض نتيجة بحث MySQL.' : 'Gemini request timed out — showing MySQL search results.',
+            ];
+        }
+    }
+
+    private function callGroq(string $apiKey, string $systemPrompt, string $userPrompt, bool $isArabic): array
+    {
+        $model = (string) config('services.rag_assistant.groq_model', 'llama-3.3-70b-versatile');
+
+        try {
+            $res = Http::withToken($apiKey)
+                ->acceptJson()
+                ->asJson()
+                ->connectTimeout(5)
+                ->timeout(25)
+                ->post('https://api.groq.com/openai/v1/chat/completions', [
+                    'model' => $model,
+                    'temperature' => 0.2,
+                    'messages' => [
+                        ['role' => 'system', 'content' => $systemPrompt],
+                        ['role' => 'user', 'content' => $userPrompt],
+                    ],
+                ]);
+
+            if ($res->status() === 429) {
+                return [
+                    'ok' => false,
+                    'quota_exceeded' => true,
+                    'error' => $isArabic
+                        ? '⚠ الليميت المجاني لـ Groq خلص النهارده — اختار Google Gemini أو MySQL Search من القائمة فوق!'
+                        : '⚠ Groq free quota exceeded — switch to Google Gemini or MySQL Search above!',
+                ];
+            }
+
+            if (!$res->successful()) {
+                return [
+                    'ok' => false,
+                    'quota_exceeded' => false,
+                    'error' => $isArabic
+                        ? "تعذر الاتصال بـ Groq (HTTP {$res->status()}) — تم عرض نتيجة بحث MySQL."
+                        : "Groq request failed (HTTP {$res->status()}) — showing MySQL search results.",
+                ];
+            }
+
+            $text = trim((string) data_get($res->json(), 'choices.0.message.content', ''));
+            if ($text === '') {
+                return [
+                    'ok' => false,
+                    'quota_exceeded' => false,
+                    'error' => $isArabic ? 'لم يرجع Groq نصاً — تم عرض نتيجة بحث MySQL.' : 'Groq returned an empty response — showing MySQL search results.',
+                ];
+            }
+
+            return ['ok' => true, 'text' => $text];
+        } catch (Throwable) {
+            return [
+                'ok' => false,
+                'quota_exceeded' => false,
+                'error' => $isArabic ? 'انتهت مهلة الاتصال بـ Groq — تم عرض نتيجة بحث MySQL.' : 'Groq request timed out — showing MySQL search results.',
+            ];
+        }
     }
 
     private function searchLocalKnowledgeBase(string $question, ?string $machineName = null): array

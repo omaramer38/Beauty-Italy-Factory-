@@ -21,6 +21,7 @@ class RagAssistantController extends Controller
         return response()->json([
             'service' => 'Cosmetics Factory RAG Assistant',
             'max_upload_kb' => $this->ragService->maxUploadKb(),
+            'providers' => $this->ragService->getProviders(),
             'health' => $health,
         ]);
     }
@@ -50,6 +51,7 @@ class RagAssistantController extends Controller
         $validated = $request->validate([
             'message' => 'required|string|min:1|max:2000',
             'machine_name' => 'nullable|string|max:150',
+            'provider' => 'nullable|string|in:auto,gemini,groq,local_mysql,external_ollama',
             'chat_history' => 'nullable|array|max:20',
             'chat_history.*.role' => 'required_with:chat_history|string|in:user,assistant',
             'chat_history.*.content' => 'required_with:chat_history|string|max:4000',
@@ -58,7 +60,8 @@ class RagAssistantController extends Controller
         $res = $this->ragService->chat(
             $validated['message'],
             $validated['machine_name'] ?? null,
-            $validated['chat_history'] ?? []
+            $validated['chat_history'] ?? [],
+            $validated['provider'] ?? 'auto'
         );
 
         if (!$res['ok']) {
@@ -102,6 +105,9 @@ class RagAssistantController extends Controller
             'answer' => $data['answer'] ?? '',
             'language' => $data['detected_language'] ?? null,
             'is_fallback' => (bool) ($data['is_fallback'] ?? false),
+            'provider_used' => $res['provider_used'] ?? 'local_mysql',
+            'quota_exceeded' => (bool) ($res['quota_exceeded'] ?? false),
+            'notice' => $res['notice'] ?? null,
             'citations' => $citations,
         ]);
     }

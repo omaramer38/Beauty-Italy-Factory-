@@ -72,12 +72,16 @@ return [
     | via Cloudflare Tunnel or VPS over HTTPS.
     */
     'rag_assistant' => [
-        'enabled' => filter_var(env('RAG_ENABLED', true), FILTER_VALIDATE_BOOLEAN),
+        'enabled' => filter_var(env('RAG_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
         'base_url' => rtrim((string) env('RAG_API_URL', ''), '/'),
         'api_key' => env('RAG_API_KEY'),
         'timeout' => (int) env('RAG_TIMEOUT', 45),
         'connect_timeout' => (int) env('RAG_CONNECT_TIMEOUT', 5),
         'max_upload_kb' => (int) env('RAG_MAX_UPLOAD_KB', 20480),
+        'gemini_api_key' => env('GEMINI_API_KEY'),
+        'gemini_model' => env('GEMINI_MODEL', 'gemini-2.5-flash'),
+        'groq_api_key' => env('GROQ_API_KEY'),
+        'groq_model' => env('GROQ_MODEL', 'llama-3.3-70b-versatile'),
     ],
 
 ];
