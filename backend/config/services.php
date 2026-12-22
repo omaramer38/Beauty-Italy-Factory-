@@ -58,6 +58,7 @@ return [
         'enabled' => filter_var(env('VISION_QC_ENABLED', true), FILTER_VALIDATE_BOOLEAN),
         'base_url' => rtrim((string) env('VISION_QC_API_URL', ''), '/'),
         'api_key' => env('VISION_QC_API_KEY'),
+        'hf_token' => env('VISION_QC_HF_TOKEN'),
         'timeout' => (int) env('VISION_QC_TIMEOUT', 45),
         'connect_timeout' => (int) env('VISION_QC_CONNECT_TIMEOUT', 5),
         'max_upload_kb' => (int) env('VISION_QC_MAX_UPLOAD_KB', 8192),

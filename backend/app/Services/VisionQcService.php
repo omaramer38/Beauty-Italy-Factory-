@@ -60,6 +60,11 @@ class VisionQcService
             ]);
         }
 
+        $hfToken = config('services.vision_qc.hf_token');
+        if (is_string($hfToken) && trim($hfToken) !== '') {
+            $request = $request->withToken(trim($hfToken));
+        }
+
         return $request;
     }
 
