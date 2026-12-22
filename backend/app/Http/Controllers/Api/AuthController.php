@@ -19,7 +19,7 @@ class AuthController extends Controller
     {
         return match ($role) {
             'Admin' => [
-                'modules' => ['dashboard', 'procurement', 'inventory', 'formulation', 'dispensing', 'quality', 'trace', 'sales_ai', 'vision_qc', 'admin'],
+                'modules' => ['dashboard', 'procurement', 'inventory', 'formulation', 'dispensing', 'quality', 'trace', 'sales_ai', 'vision_qc', 'rag_ai', 'admin'],
                 'landing' => 'dashboard',
                 'can_manage_users' => true,
                 'can_view_audit' => true,
@@ -31,12 +31,12 @@ class AuthController extends Controller
                 'can_sell' => true,
             ],
             'Procurement Specialist' => [
-                'modules' => ['dashboard', 'procurement', 'inventory', 'sales_ai'],
+                'modules' => ['dashboard', 'procurement', 'inventory', 'sales_ai', 'rag_ai'],
                 'landing' => 'procurement',
                 'can_procure' => true,
             ],
             'Warehouse Operator' => [
-                'modules' => ['dashboard', 'procurement', 'inventory', 'trace', 'sales_ai'],
+                'modules' => ['dashboard', 'procurement', 'inventory', 'trace', 'sales_ai', 'rag_ai'],
                 'landing' => 'inventory',
                 'can_receive' => true,
                 'can_move_lots' => true,
@@ -44,24 +44,24 @@ class AuthController extends Controller
                 'can_sell' => true,
             ],
             'R&D Chemist' => [
-                'modules' => ['dashboard', 'inventory', 'formulation', 'sales_ai'],
+                'modules' => ['dashboard', 'inventory', 'formulation', 'sales_ai', 'rag_ai'],
                 'landing' => 'formulation',
                 'can_edit_formulas' => true,
                 'can_launch_batch' => true,
             ],
             'Shopfloor Operator' => [
-                'modules' => ['dashboard', 'dispensing', 'vision_qc'],
+                'modules' => ['dashboard', 'dispensing', 'vision_qc', 'rag_ai'],
                 'landing' => 'dispensing',
                 'can_dispense' => true,
             ],
             'QC Lab Analyst' => [
-                'modules' => ['dashboard', 'inventory', 'quality', 'vision_qc'],
+                'modules' => ['dashboard', 'inventory', 'quality', 'vision_qc', 'rag_ai'],
                 'landing' => 'quality',
                 'can_approve_lots' => true,
                 'can_update_qc' => true,
             ],
             'QA Manager' => [
-                'modules' => ['dashboard', 'inventory', 'formulation', 'quality', 'trace', 'sales_ai', 'vision_qc', 'admin'],
+                'modules' => ['dashboard', 'inventory', 'formulation', 'quality', 'trace', 'sales_ai', 'vision_qc', 'rag_ai', 'admin'],
                 'landing' => 'quality',
                 'can_view_audit' => true,
                 'can_approve_lots' => true,

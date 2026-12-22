@@ -30,6 +30,7 @@ const I18N = {
     nav_vision_qc: '٥ب. فحص الجودة البصري (AI)',
     nav_trace: '٦. المبيعات والتتبع',
     nav_sales_ai: '٧. توقعات المبيعات (AI)',
+    nav_rag_ai: '٨. المساعد الفني (AI)',
     nav_admin: 'الإدارة وسجل التدقيق',
     logout: 'تسجيل الخروج',
 
@@ -157,6 +158,7 @@ const I18N = {
     nav_vision_qc: '5B. AI Vision QC',
     nav_trace: '6. Sales & Traceability',
     nav_sales_ai: '7. AI Sales Forecast',
+    nav_rag_ai: '8. RAG Assistant',
     nav_admin: 'Admin & Audit Trail',
     logout: 'Sign Out',
 

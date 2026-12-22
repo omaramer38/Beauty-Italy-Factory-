@@ -748,6 +748,7 @@ const nav = [
   { id: 'vision_qc', label: '5B. AI Vision QC', icon: 'scan' },
   { id: 'trace', label: '6. Sales & Traceability', icon: 'trace' },
   { id: 'sales_ai', label: '7. AI Sales Forecast', icon: 'sparkles' },
+  { id: 'rag_ai', label: '8. RAG Assistant', icon: 'file' },
   { id: 'admin', label: 'Admin & Audit Trail', icon: 'users' },
 ];
 

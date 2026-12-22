@@ -191,6 +191,7 @@ function App() {
     vision_qc: <VisionQc notify={notify} navigate={safeNavigate} initialSampleNumber={page === 'vision_qc' ? targetEntityId : null}/>,
     trace: <Traceability notify={notify} navigate={safeNavigate} onOpenScanner={() => setScannerOpen(true)}/>,
     sales_ai: <SalesAi notify={notify}/>,
+    rag_ai: <RagAssistant user={user} notify={notify}/>,
     admin: <AdminCenter user={user} notify={notify}/>,
   };
 

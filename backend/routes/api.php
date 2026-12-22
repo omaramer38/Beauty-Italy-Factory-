@@ -2,6 +2,7 @@
 
 use App\Http\Controllers\Api\AuthController;
 use App\Http\Controllers\Api\PhaseOneApiController;
+use App\Http\Controllers\Api\RagAssistantController;
 use App\Http\Controllers\Api\SalesAiController;
 use App\Http\Controllers\Api\VisionQcController;
 use Illuminate\Http\Request;
@@ -136,5 +137,18 @@ Route::prefix('v1')->group(function () {
                 Route::get('/samples', [VisionQcController::class, 'samples']);
                 Route::post('/inspect', [VisionQcController::class, 'inspect'])->middleware('throttle:10,1');
             });
+
+        // Cosmetics Factory RAG Technical Assistant (Local Ollama + Cloudflare Tunnel / VPS)
+        Route::prefix('ai/assistant')->group(function () {
+            Route::get('/status', [RagAssistantController::class, 'status']);
+            Route::get('/machines', [RagAssistantController::class, 'machines']);
+            Route::get('/documents', [RagAssistantController::class, 'documents']);
+            Route::post('/chat', [RagAssistantController::class, 'chat'])->middleware('throttle:20,1');
+
+            Route::middleware('erp.role:Admin,QA Manager,R&D Chemist')->group(function () {
+                Route::post('/documents/upload', [RagAssistantController::class, 'uploadDocument'])->middleware('throttle:10,1');
+                Route::delete('/documents/{docId}', [RagAssistantController::class, 'deleteDocument'])->middleware('throttle:10,1');
+            });
+        });
     });
 });

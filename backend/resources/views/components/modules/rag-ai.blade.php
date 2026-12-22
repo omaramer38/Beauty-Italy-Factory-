@@ -1,0 +1,341 @@
+@verbatim
+// Cosmetics Factory RAG Technical Assistant (Ollama + ChromaDB + Reranker via Laravel Proxy)
+function RagAssistant({ user, notify }) {
+  const { L } = useLang();
+  const [statusData, setStatusData] = useState(null);
+  const [statusLoading, setStatusLoading] = useState(true);
+  const [machines, setMachines] = useState([]);
+  const [selectedMachine, setSelectedMachine] = useState('');
+  const [documents, setDocuments] = useState([]);
+  const [docsLoading, setDocsLoading] = useState(false);
+
+  const [messages, setMessages] = useState([]);
+  const [input, setInput] = useState('');
+  const [sending, setSending] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
+
+  const [uploadFile, setUploadFile] = useState(null);
+  const [uploadMachine, setUploadMachine] = useState('');
+  const [uploading, setUploading] = useState(false);
+
+  const chatEndRef = useRef(null);
+  const canManageDocs = ['Admin', 'QA Manager', 'R&D Chemist'].includes(user?.role);
+
+  useEffect(() => {
+    if (chatEndRef.current) {
+      chatEndRef.current.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [messages, sending]);
+
+  const checkStatus = async (forceRefresh = false) => {
+    setStatusLoading(true);
+    try {
+      const url = forceRefresh ? '/api/v1/ai/assistant/status?refresh=1' : '/api/v1/ai/assistant/status';
+      const { ok, data } = await apiJson(url);
+      if (ok && data) {
+        setStatusData(data);
+        if (Array.isArray(data.health?.available_machines) && data.health.available_machines.length > 0) {
+          setMachines(data.health.available_machines);
+        }
+      }
+    } finally {
+      setStatusLoading(false);
+    }
+  };
+
+  const loadMachinesAndDocs = async () => {
+    setDocsLoading(true);
+    try {
+      const [mRes, dRes] = await Promise.all([
+        apiJson('/api/v1/ai/assistant/machines'),
+        apiJson('/api/v1/ai/assistant/documents'),
+      ]);
+      if (mRes.ok && Array.isArray(mRes.data?.machines)) setMachines(mRes.data.machines);
+      if (dRes.ok && Array.isArray(dRes.data?.documents)) setDocuments(dRes.data.documents);
+    } finally {
+      setDocsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    checkStatus(false);
+    loadMachinesAndDocs();
+  }, []);
+
+  const handleSend = async (e) => {
+    if (e) e.preventDefault();
+    const text = input.trim();
+    if (!text || sending) return;
+
+    setErrorMsg('');
+    const historyToSend = messages.slice(-10).map(m => ({ role: m.role, content: m.content }));
+    const nextUserMsg = { role: 'user', content: text };
+    setMessages(prev => [...prev, nextUserMsg]);
+    setInput('');
+    setSending(true);
+
+    try {
+      const { ok, data, errorMsg: apiErr } = await apiJson('/api/v1/ai/assistant/chat', {
+        method: 'POST',
+        body: JSON.stringify({
+          message: text,
+          machine_name: selectedMachine || null,
+          chat_history: historyToSend,
+        }),
+      });
+
+      if (!ok) {
+        setErrorMsg(apiErr || L('تعذر الاتصال بالمساعد الذكي.', 'Failed to contact RAG Assistant.'));
+        return;
+      }
+
+      setMessages(prev => [
+        ...prev,
+        {
+          role: 'assistant',
+          content: data.answer || '',
+          citations: Array.isArray(data.citations) ? data.citations : [],
+          is_fallback: Boolean(data.is_fallback),
+        },
+      ]);
+    } catch (err) {
+      setErrorMsg(L('حدث خطأ غير متوقع أثناء إرسال السؤال.', 'Unexpected network error.'));
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleUpload = async (e) => {
+    e.preventDefault();
+    if (!uploadFile || uploading) return;
+    setErrorMsg('');
+    setUploading(true);
+    try {
+      const formData = new FormData();
+      formData.append('file', uploadFile);
+      if (uploadMachine.trim()) formData.append('machine_name', uploadMachine.trim());
+
+      const token = window.getAuthToken ? window.getAuthToken() : '';
+      const headers = { 'Accept': 'application/json' };
+      if (token) headers['Authorization'] = `Bearer ${token}`;
+
+      const res = await fetch('/api/v1/ai/assistant/documents/upload', {
+        method: 'POST',
+        headers,
+        body: formData,
+      });
+
+      if (res.status === 401) {
+        if (window.setAuthToken) window.setAuthToken('');
+        window.dispatchEvent(new CustomEvent('bif:unauthorized'));
+        return;
+      }
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const firstErr = data?.errors ? Object.values(data.errors).flat()[0] : null;
+        setErrorMsg(firstErr || data?.message || L('فشل رفع الكتالوج.', 'Failed to upload manual.'));
+        return;
+      }
+
+      setUploadFile(null);
+      setUploadMachine('');
+      notify(L('تم رفع الملف وفهرسته بنجاح', 'Manual uploaded & indexed'));
+      loadMachinesAndDocs();
+      checkStatus(true);
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleDeleteDoc = async (docId) => {
+    if (!docId) return;
+    const { ok, errorMsg: apiErr } = await apiJson(`/api/v1/ai/assistant/documents/${encodeURIComponent(docId)}`, {
+      method: 'DELETE',
+    });
+    if (!ok) {
+      setErrorMsg(apiErr || L('تعذر حذف الملف.', 'Failed to delete document.'));
+      return;
+    }
+    notify(L('تم حذف الملف من قاعدة المعرفة', 'Document removed'));
+    loadMachinesAndDocs();
+    checkStatus(true);
+  };
+
+  const health = statusData?.health || {};
+  const isOnline = Boolean(health.online);
+  const trHealthMsg = (h) => {
+    if (h?.online && h?.ollama_connected) return L('المساعد الذكي و Ollama متصلان وجاهزان.', 'RAG Assistant & Ollama LLM are online and ready.');
+    if (h?.online) return L('الخدمة متصلة ولكن Ollama غير متصل حالياً.', 'RAG service is reachable, but Ollama LLM is offline.');
+    if (h?.status === 'disabled') return L('الخدمة معطّلة مؤقتاً من ملف الإعدادات.', 'RAG Assistant is disabled via RAG_ENABLED=false.');
+    if (h?.status === 'unconfigured') return L('رابط الخدمة (RAG_API_URL) غير مضاف بعد في backend/.env.', 'RAG_API_URL is not configured yet in backend/.env.');
+    return L('تعذر الوصول لخدمة المساعد الذكي (تأكد من تشغيل السيرفر / Cloudflare Tunnel).', 'Could not reach the RAG Assistant service.');
+  };
+
+  return (
+    <div className="page">
+      <div className="page-head">
+        <div>
+          <span className="eyebrow">{L('المساعد الفني الذكي · RAG CHATBOT', 'TECHNICAL ASSISTANT · RAG CHATBOT')}</span>
+          <h1>{L('شات بوت الماكينات والكتالوجات (AI)', 'Factory Machine & Manual Assistant')}</h1>
+          <p>{L('اسأل بالعربي أو الإنجليزي عن أعطال الماكينات وإجراءات التشغيل والكتالوجات — يرد بالمصدر وأرقام الصفحات، ويعمل محلياً بدون أي حدود استخدام.', 'Ask in Arabic or English about machine troubleshooting, SOPs, and manuals — cites exact sources & page numbers with zero usage quotas.')}</p>
+        </div>
+        <div className="head-actions" style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <Button variant="secondary" icon="clock" onClick={() => { checkStatus(true); loadMachinesAndDocs(); }} disabled={statusLoading}>
+            {statusLoading ? L('جاري الفحص...', 'Checking...') : L('فحص الاتصال', 'Check Health')}
+          </Button>
+          {messages.length > 0 && (
+            <Button variant="secondary" icon="trash" onClick={() => setMessages([])}>
+              {L('مسح المحادثة', 'Clear Chat')}
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {/* Health Card */}
+      <div className="card card-pad" style={{ marginBottom: 18, padding: 16, display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+          <div style={{ width: 40, height: 40, borderRadius: 12, display: 'grid', placeItems: 'center', background: isOnline ? 'var(--emerald-light)' : 'var(--amber-light)', color: isOnline ? 'var(--emerald-dark)' : 'var(--amber-dark)' }}>
+            <Icon name="sparkles" size={20}/>
+          </div>
+          <div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <strong style={{ fontSize: 14 }}>{L('حالة المساعد الذكي (RAG + Ollama)', 'RAG Assistant Status')}</strong>
+              <Status type={isOnline && health.ollama_connected ? 'approved' : (isOnline ? 'warning' : 'danger')}>
+                {isOnline && health.ollama_connected ? L('متصل وجاهز', 'Online') : (health.status || 'Offline')}
+              </Status>
+            </div>
+            <div style={{ fontSize: 12, color: 'var(--stone-500)', marginTop: 3 }}>
+              {trHealthMsg(health)}
+              {health.host && <span style={{ marginInlineStart: 8, fontFamily: 'monospace' }}>({health.host})</span>}
+            </div>
+          </div>
+        </div>
+        <div style={{ display: 'flex', gap: '8px 16px', fontSize: 12, flexWrap: 'wrap' }}>
+          <div><span style={{ color: 'var(--stone-500)' }}>{L('الموديل', 'Model')}: </span><strong>{health.ollama_model || '—'}</strong></div>
+          <div><span style={{ color: 'var(--stone-500)' }}>{L('الأجزاء المفهرسة', 'Chunks')}: </span><strong>{health.vector_db_chunks ?? 0}</strong></div>
+          <div><span style={{ color: 'var(--stone-500)' }}>{L('زمن الرد', 'Latency')}: </span><strong>{health.latency_ms ? `${health.latency_ms} ms` : '—'}</strong></div>
+        </div>
+      </div>
+
+      {errorMsg && (
+        <div className="card card-pad" style={{ marginBottom: 16, padding: 14, borderColor: 'var(--rose)', background: 'var(--rose-light)', color: 'var(--rose-dark)', fontSize: 13, fontWeight: 600 }}>
+          ⚠ {errorMsg}
+        </div>
+      )}
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 320px), 1fr))', gap: 18, alignItems: 'start' }}>
+        {/* Chat Column */}
+        <div className="card card-pad" style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 12, minWidth: 0, gridColumn: 'span 1' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <h3 style={{ margin: 0, fontSize: 15 }}>{L('المحادثة الفنية المباشرة', 'Live Technical Chat')}</h3>
+            <select className="erp-input" style={{ maxWidth: 240 }} value={selectedMachine} onChange={e => setSelectedMachine(e.target.value)}>
+              <option value="">{L('كل الماكينات والكتالوجات', 'All Machines & Manuals')}</option>
+              {machines.map(m => <option key={m} value={m}>{m}</option>)}
+            </select>
+          </div>
+
+          <div style={{ minHeight: 320, maxHeight: 460, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 10, padding: 12, background: 'var(--stone-50)', border: '1px solid var(--stone-200)', borderRadius: 12 }}>
+            {messages.length === 0 ? (
+              <div style={{ textAlign: 'center', padding: '56px 16px', color: 'var(--stone-500)', fontSize: 13 }}>
+                <div style={{ marginBottom: 8, opacity: 0.6 }}><Icon name="sparkles" size={28}/></div>
+                <strong>{L('ابدأ بسؤال فني عن أي ماكينة أو عطل', 'Ask any technical question about your machines')}</strong>
+                <div style={{ fontSize: 11, marginTop: 6 }}>
+                  {L('مثال: "ما أسباب الخطأ E04 في ماكينة التعبئة وكيف يمكن حله؟"', 'Example: "What is the max capacity of Nordenmatic 702?"')}
+                </div>
+              </div>
+            ) : messages.map((msg, idx) => {
+              const isUser = msg.role === 'user';
+              return (
+                <div key={idx} style={{ alignSelf: isUser ? 'flex-start' : 'flex-end', maxWidth: '88%', background: isUser ? 'var(--noir-950)' : '#fff', color: isUser ? '#f5f1ea' : 'var(--noir-900)', border: isUser ? 'none' : '1px solid var(--stone-200)', borderRadius: 12, padding: '10px 14px', fontSize: 13, whiteSpace: 'pre-wrap', lineHeight: 1.6 }}>
+                  <div>{msg.content}</div>
+                  {!isUser && Array.isArray(msg.citations) && msg.citations.length > 0 && (
+                    <div style={{ marginTop: 8, paddingTop: 8, borderTop: '1px solid var(--stone-200)', fontSize: 11, color: 'var(--stone-500)' }}>
+                      <strong>{L('المصادر:', 'Sources:')}</strong>
+                      {msg.citations.map((c, i) => (
+                        <div key={i}>• {c.file}{c.pages?.length ? ` (${L('صفحة', 'p.')} ${c.pages.join(', ')})` : ''}</div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+            {sending && (
+              <div style={{ alignSelf: 'flex-end', background: '#fff', border: '1px solid var(--stone-200)', borderRadius: 12, padding: '10px 14px', fontSize: 12, color: 'var(--stone-500)' }}>
+                {L('جاري البحث في الكتالوجات وصياغة الإجابة...', 'Searching manuals & generating answer...')}
+              </div>
+            )}
+            <div ref={chatEndRef}/>
+          </div>
+
+          <form onSubmit={handleSend} style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <input
+              className="erp-input"
+              style={{ flex: 1, minWidth: 180 }}
+              value={input}
+              onChange={e => setInput(e.target.value)}
+              placeholder={L('اكتب سؤالك هنا (عربي أو English)...', 'Type your question (Arabic or English)...')}
+              disabled={sending}
+            />
+            <Button type="submit" variant="primary" icon="arrow" disabled={sending || !input.trim()}>
+              {sending ? L('جاري الإرسال...', 'Sending...') : L('إرسال', 'Send')}
+            </Button>
+          </form>
+        </div>
+
+        {/* Manuals & Knowledge Base Column */}
+        <div className="card card-pad" style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0 }}>
+          <h3 style={{ margin: 0, fontSize: 15 }}>{L('الكتالوجات وقاعدة المعرفة', 'Manuals & Knowledge Base')}</h3>
+
+          {canManageDocs && (
+            <form onSubmit={handleUpload} style={{ display: 'flex', flexDirection: 'column', gap: 10, padding: 12, background: 'var(--stone-50)', border: '1px solid var(--stone-200)', borderRadius: 10 }}>
+              <input className="erp-input" value={uploadMachine} onChange={e => setUploadMachine(e.target.value)} placeholder={L('اسم الماكينة (اختياري)', 'Machine name (optional)')}/>
+              <input className="erp-input" type="file" accept=".pdf,.docx,.doc,.txt,.csv,.xlsx,.xls" onChange={e => setUploadFile(e.target.files?.[0] || null)}/>
+              <Button type="submit" variant="secondary" icon="plus" disabled={uploading || !uploadFile}>
+                {uploading ? L('جاري الرفع والفهرسة...', 'Uploading...') : L('رفع كتالوج جديد', 'Upload Manual')}
+              </Button>
+            </form>
+          )}
+
+          {docsLoading ? (
+            <Loader text={L('جاري تحميل الكتالوجات...', 'Loading documents...')}/>
+          ) : documents.length === 0 ? (
+            <div style={{ fontSize: 12, color: 'var(--stone-500)', textAlign: 'center', padding: 20 }}>
+              {L('لا توجد كتالوجات محمّلة حالياً (أو الخدمة غير متصلة).', 'No indexed documents yet (or RAG service offline).')}
+            </div>
+          ) : (
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>{L('الملف', 'File')}</th>
+                    <th>{L('الماكينة', 'Machine')}</th>
+                    <th>{L('الأجزاء', 'Chunks')}</th>
+                    {canManageDocs && <th>{L('حذف', 'Delete')}</th>}
+                  </tr>
+                </thead>
+                <tbody>
+                  {documents.map((doc, idx) => (
+                    <tr key={doc.doc_id || doc.id || idx}>
+                      <td><strong style={{ fontSize: 12 }}>{doc.filename || doc.name || doc.source_file || '—'}</strong></td>
+                      <td style={{ fontSize: 12 }}>{doc.machine_name || '—'}</td>
+                      <td>{doc.chunk_count ?? doc.chunks ?? '—'}</td>
+                      {canManageDocs && (
+                        <td>
+                          <button type="button" className="btn-ghost" style={{ color: 'var(--rose-dark)', fontSize: 12 }} onClick={() => handleDeleteDoc(doc.doc_id || doc.id)}>
+                            {L('حذف', 'Delete')}
+                          </button>
+                        </td>
+                      )}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+@endverbatim

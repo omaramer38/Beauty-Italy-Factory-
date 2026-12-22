@@ -83,6 +83,7 @@
     @include('components.modules.vision-qc')
     @include('components.modules.traceability')
     @include('components.modules.sales-ai')
+    @include('components.modules.rag-ai')
     @include('components.modules.admin')
 
     {{-- Root App Shell & Dispatcher --}}
