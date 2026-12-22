@@ -1,1194 +1,1006 @@
 @verbatim
-// Module 3: Formulation Studio & BOM Master Recipe Editor
+// Stage 3: Formulation & Pre-Production Material Check (Searchable Products Table + Beautiful Prep/Steps Modal)
+function Formulation({ activeCode, notify, navigate, onLaunchBatch, onOpenLot }) {
+  const { L } = useLang();
+  const [code, setCode] = useState(activeCode || 'FRM-SC-0042');
+  const [data, setData] = useState(null);
+  const [avail, setAvail] = useState(null);
+  const [targetSize, setTargetSize] = useState(1000);
+  const [desiredUnits, setDesiredUnits] = useState('');
+  const [lineCode, setLineCode] = useState('L01');
+  const [loading, setLoading] = useState(true);
+  const [modalLoading, setModalLoading] = useState(false);
+  const [launching, setLaunching] = useState(false);
 
-/* -------------------------------------------------------------
-   PRINTABLE GMP MASTER FORMULATION SHEET MODAL
--------------------------------------------------------------- */
-function MasterFormulaPrintModal({ form, scaledSize, onClose }) {
-  if (!form) return null;
-  return (
-    <div className="modal-overlay" onClick={onClose}>
-      <div className="modal" style={{ maxWidth: '820px' }} onClick={e => e.stopPropagation()}>
-        <div className="modal-header">
-          <h2>Official GMP Master Formulation Specification (ISO 22716)</h2>
-          <button className="icon-button" onClick={onClose}><Icon name="close" size={16}/></button>
-        </div>
-        <div className="modal-body" id="print-area">
-          <div id="master-formula-report-sheet" className="report-paper" style={{ border: '2px solid #0f172a', padding: '24px', background: 'white', fontFamily: 'serif' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: '2px solid #0f172a', paddingBottom: '12px', marginBottom: '14px' }}>
-              <div>
-                <h1 style={{ fontSize: '18px', fontWeight: 'bold' }}>BEAUTY ITALY FACTORY S.P.A. · MILANO</h1>
-                <p style={{ fontSize: '11px', color: '#475569' }}>Standard Operating Procedure: GMP-SOP-FORM-042 · Controlled Copy</p>
-                <div style={{ fontSize: '10px', color: '#059669', fontWeight: 'bold', marginTop: '4px' }}>ISO 22716 & EU Cosmetics Regulation (EC) 1223/2009 Certified</div>
-              </div>
-              <QRCodeImage text={`FORMULA:${form.code}|V:${form.version}|BATCH:${scaledSize}KG`} size={75} showLabel={true} labelText={form.code}/>
-            </div>
+  const [search, setSearch] = useState('');
+  const [catFilter, setCatFilter] = useState('all');
+  const [page, setPage] = useState(1);
+  const pageSize = 8;
 
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4,1fr)', gap: '10px', fontSize: '10px', background: '#f8fafc', padding: '10px', border: '1px solid #cbd5e1', marginBottom: '14px' }}>
-              <div><strong>Formula Code:</strong> {form.code}</div>
-              <div><strong>Product:</strong> {form.productName}</div>
-              <div><strong>Active Version:</strong> {form.version} ({form.status})</div>
-              <div><strong>Batch Target:</strong> {scaledSize} kg</div>
-              <div><strong>Author:</strong> {form.author}</div>
-              <div><strong>Effective:</strong> {form.effectiveDate}</div>
-              <div><strong>Target pH:</strong> {form.phSpec}</div>
-              <div><strong>Viscosity:</strong> {form.viscositySpec}</div>
-            </div>
+  const [showDetailModal, setShowDetailModal] = useState(false);
+  const [showShortageModal, setShowShortageModal] = useState(false);
+  const [showNewFormulaModal, setShowNewFormulaModal] = useState(false);
+  const [editingCode, setEditingCode] = useState(null);
+  const [entryMode, setEntryMode] = useState('pct'); // 'pct' | 'kg'
+  const [showAddLineModal, setShowAddLineModal] = useState(false);
+  const [items, setItems] = useState([]);
 
-            <h3 style={{ fontSize: '12px', marginBottom: '8px', textTransform: 'uppercase' }}>Formula Composition Checklist ({scaledSize} kg scaled)</h3>
-            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '10px', marginBottom: '16px' }} border="1">
-              <thead>
-                <tr style={{ background: '#f1f5f9' }}>
-                  <th style={{ padding: '6px' }}>Phase</th>
-                  <th style={{ padding: '6px' }}>Code</th>
-                  <th style={{ padding: '6px' }}>INCI Name</th>
-                  <th style={{ padding: '6px' }}>Technical Name</th>
-                  <th style={{ padding: '6px', textAlign: 'right' }}>% w/w</th>
-                  <th style={{ padding: '6px', textAlign: 'right' }}>Scale Qty (kg)</th>
-                  <th style={{ padding: '6px' }}>Assigned Lot</th>
-                  <th style={{ padding: '6px' }}>Weighed / Sign</th>
-                </tr>
-              </thead>
-              <tbody>
-                {form.lines.map((l, i) => (
-                  <tr key={i}>
-                    <td style={{ padding: '6px', textAlign: 'center', fontWeight: 'bold' }}>{l.phase}</td>
-                    <td style={{ padding: '6px' }}><code>{l.item_code}</code></td>
-                    <td style={{ padding: '6px' }}><strong>{l.inci}</strong></td>
-                    <td style={{ padding: '6px' }}>{l.tech}</td>
-                    <td style={{ padding: '6px', textAlign: 'right' }}>{parseFloat(l.percentage).toFixed(3)}%</td>
-                    <td style={{ padding: '6px', textAlign: 'right', fontWeight: 'bold' }}>{((l.percentage / 100) * scaledSize).toFixed(2)} kg</td>
-                    <td style={{ padding: '6px', fontSize: '9px' }}>{l.stock.lot_number}</td>
-                    <td style={{ padding: '6px', width: '80px', textAlign: 'center' }}>[ &nbsp; &nbsp; &nbsp; ]</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+  const [newFormula, setNewFormula] = useState({
+    product_name: '',
+    category: 'Skincare',
+    target_batch_size: 100,
+    standard_units: 100,
+    qc_specs: [{ parameter_name: '', min_spec: '', max_spec: '' }],
+    lines: [{ phase: 'Phase 1', item_id: '', percentage: 50, weight_kg: 50, target_temp: '', notes: '' }],
+  });
+  const [lineForm, setLineForm] = useState({ phase: 'Phase 1', item_id: '', percentage: 10, function: '', target_temp: '', notes: '' });
 
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '12px', borderTop: '1px solid #cbd5e1', paddingTop: '12px', fontSize: '9px' }}>
-              {form.approvals.map((app, i) => (
-                <div key={i} style={{ border: '1px solid #e2e8f0', padding: '8px', borderRadius: '4px' }}>
-                  <div><strong>{app.role}:</strong> {app.name}</div>
-                  <div style={{ color: '#047857', marginTop: '2px' }}>✓ 21 CFR Part 11 Electronically Signed</div>
-                  <div style={{ color: '#64748b' }}>Date: {app.signedAt}</div>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-        <div className="modal-footer">
-          <Button variant="secondary" onClick={onClose}>Close</Button>
-          <Button variant="secondary" icon="printer" onClick={() => window.cleanPrint('master-formula-report-sheet', `Master-Formula-${form.code}.pdf`)}>
-            🖨️ Clean Print (طباعة)
-          </Button>
-          <Button variant="primary" icon="file" onClick={() => window.downloadReportPdf('master-formula-report-sheet', `Master-Formula-${form.code}.pdf`)}>
-            📥 Download Official PDF (تحميل تقرير PDF)
-          </Button>
-        </div>
-      </div>
-    </div>
-  );
-}
+  const loadFormula = async (targetCode, openModal = false) => {
+    if (openModal) setModalLoading(true);
+    else if (!data) setLoading(true);
+    try {
+      const res = await fetch(`/api/v1/formulations/${encodeURIComponent(targetCode || code)}`).then(r => r.json());
+      setData(res);
+      const sz = Number(res.targetBatchSize || res.target_batch_size || 1000);
+      setTargetSize(sz);
+      setDesiredUnits(res.standardUnits ? String(res.standardUnits) : '');
+      const fCode = res.code || targetCode || code;
+      const av = await fetch(`/api/v1/formulations/${encodeURIComponent(fCode)}/availability?target_size=${sz}`).then(r => r.json());
+      setAvail(av);
+    } catch (e) {}
+    setLoading(false);
+    setModalLoading(false);
+  };
 
-/* -------------------------------------------------------------
-   FORMULATION STUDIO MAIN COMPONENT
--------------------------------------------------------------- */
-function Formulation({ activeCode, onLaunchBatch, notify, onOpenLot }) {
-  const [form, setForm] = useState(null);
-  const [currentCode, setCurrentCode] = useState(activeCode || 'FRM-SC-0042');
-  const [activeSubtab, setActiveSubtab] = useState('composition');
-  const [scaledBatchSize, setScaledBatchSize] = useState(1000.00);
-  const [tableSearch, setTableSearch] = useState('');
-  const [phaseFilter, setPhaseFilter] = useState('ALL');
-  const [printModal, setPrintModal] = useState(false);
-  const [launchModal, setLaunchModal] = useState(false);
-  const [newRevisionModal, setNewRevisionModal] = useState(false);
-  const [launchLine, setLaunchLine] = useState('L01');
-
-  // Master Items List & Modals
-  const [availableItems, setAvailableItems] = useState([]);
-  const [newFormulaModal, setNewFormulaModal] = useState(false);
-  const [addIngModal, setAddIngModal] = useState(false);
-
-  // New Formulation Builder State
-  const [nfCode, setNfCode] = useState('FRM-SK-00' + Math.floor(Math.random() * 899 + 100));
-  const [nfName, setNfName] = useState('Hydra-Luxe Botanical Face Cream 50ml');
-  const [nfCategory, setNfCategory] = useState('Skincare');
-  const [nfBatchSize, setNfBatchSize] = useState(1000.00);
-  const [nfAuthor, setNfAuthor] = useState('Marco Conti (Admin)');
-  const [nfPh, setNfPh] = useState('5.50 - 6.50');
-  const [nfViscosity, setNfViscosity] = useState('18,000 - 24,000 cP');
-  const [nfDensity, setNfDensity] = useState('0.98 - 1.02 g/ml');
-  
-  const defaultLines = [
-    { phase: 'A', item_name: 'Purified Water EP/USP', item_code: 'RM-00001', inci_name: 'Aqua', function: 'Solvent', percentage: 67.5, cost_per_unit: 0.15 },
-    { phase: 'A', item_name: 'Vegetable Glycerin 99.5%', item_code: 'RM-00002', inci_name: 'Glycerin', function: 'Humectant', percentage: 5.0, cost_per_unit: 2.80 },
-    { phase: 'A', item_name: 'Niacinamide USP (Vitamin B3)', item_code: 'RM-00003', inci_name: 'Niacinamide', function: 'Active', percentage: 4.0, cost_per_unit: 14.50 },
-    { phase: 'A', item_name: 'Xanthan Gum Transparent', item_code: 'RM-00004', inci_name: 'Xanthan Gum', function: 'Thickener', percentage: 0.5, cost_per_unit: 12.00 },
-    { phase: 'B', item_name: 'Cetearyl Alcohol (Lanette O)', item_code: 'RM-00005', inci_name: 'Cetearyl Alcohol', function: 'Emulsifier', percentage: 6.0, cost_per_unit: 4.20 },
-    { phase: 'B', item_name: 'Caprylic/Capric Triglyceride (MCT)', item_code: 'RM-00006', inci_name: 'Caprylic/Capric Triglyceride', function: 'Emollient', percentage: 8.0, cost_per_unit: 6.50 },
-    { phase: 'B', item_name: 'Organic Shea Butter Refined', item_code: 'RM-00007', inci_name: 'Butyrospermum Parkii Butter', function: 'Emollient', percentage: 5.0, cost_per_unit: 9.80 },
-    { phase: 'C', item_name: 'Retinol 10% Encapsulated', item_code: 'RM-00008', inci_name: 'Retinol', function: 'Active', percentage: 2.0, cost_per_unit: 120.00 },
-    { phase: 'C', item_name: 'Euxyl PE 9010 Preservative', item_code: 'RM-00009', inci_name: 'Phenoxyethanol', function: 'Preservative', percentage: 1.0, cost_per_unit: 16.50 },
-    { phase: 'C', item_name: 'Signature Fragrance Bloom', item_code: 'RM-00010', inci_name: 'Parfum', function: 'Fragrance', percentage: 1.0, cost_per_unit: 45.00 },
-  ];
-  const [nfLines, setNfLines] = useState(defaultLines);
-
-  // Single Ingredient Add State
-  const [singlePhase, setSinglePhase] = useState('A');
-  const [singleItemId, setSingleItemId] = useState('');
-  const [singleItemName, setSingleItemName] = useState('');
-  const [singleItemCode, setSingleItemCode] = useState('');
-  const [singlePct, setSinglePct] = useState('2.0');
-  const [singleFunction, setSingleFunction] = useState('Active');
-  const [singleCost, setSingleCost] = useState('10.0');
-
+  useEffect(() => { loadFormula(code); }, [code]);
   useEffect(() => {
-    fetch('/api/v1/items')
-      .then(r => r.json())
-      .then(data => setAvailableItems(data || []))
-      .catch(e => console.error(e));
+    fetch('/api/v1/items').then(r => r.json()).then(res => setItems(res.items || res || [])).catch(() => {});
   }, []);
+  useEffect(() => { setPage(1); }, [search, catFilter]);
 
-  useEffect(() => {
-    if (activeCode && activeCode !== currentCode) {
-      setCurrentCode(activeCode);
+  const openProductModal = (fCode) => {
+    setCode(fCode);
+    setShowDetailModal(true);
+    loadFormula(fCode, true);
+  };
+
+  const recheckAvailability = async (newSize, explicitUnits = null) => {
+    setTargetSize(newSize);
+    const baseSz = Number(data?.targetBatchSize || 0);
+    const stdU = Number(data?.standardUnits || 0);
+    if (explicitUnits !== null) {
+      setDesiredUnits(explicitUnits);
+    } else if (stdU > 0 && baseSz > 0 && Number(newSize) > 0) {
+      setDesiredUnits(String(Math.max(1, Math.round((Number(newSize) / baseSz) * stdU))));
     }
-  }, [activeCode]);
+    if (!data?.code || Number(newSize) <= 0) return;
+    const av = await fetch(`/api/v1/formulations/${encodeURIComponent(data.code)}/availability?target_size=${newSize}`).then(r => r.json());
+    setAvail(av);
+  };
 
-  useEffect(() => {
-    fetch(`/api/v1/formulations/${currentCode}`)
-      .then(res => res.json())
-      .then(data => {
-        setForm(data);
-        setScaledBatchSize(data.targetBatchSize || 1000.00);
-      })
-      .catch(err => console.error(err));
-  }, [currentCode]);
+  const handleScaleByUnits = (unitsVal) => {
+    setDesiredUnits(unitsVal);
+    const baseSz = Number(data?.targetBatchSize || 100);
+    const stdU = Number(data?.standardUnits || 0);
+    const u = Number(unitsVal);
+    if (stdU > 0 && u > 0) {
+      const scaledKg = Math.round(((u / stdU) * baseSz) * 1000) / 1000;
+      recheckAvailability(scaledKg, String(unitsVal));
+    }
+  };
 
-  if (!form) return <div style={{ padding: '40px', textAlign: 'center', color: '#64748b' }}>Connecting to MySQL Formulation Repository...</div>;
+  const handleLaunchBatch = async () => {
+    if (!data?.code) return;
+    setLaunching(true);
+    try {
+      const { ok, data: json, errorMsg } = await apiJson(`/api/v1/formulations/${encodeURIComponent(data.code)}/create-batch`, {
+        method: 'POST',
+        body: JSON.stringify({
+          target_size: Number(targetSize),
+          target_units: Number(desiredUnits) > 0 ? Number(desiredUnits) : null,
+          line_code: lineCode,
+        }),
+      });
+      if (!ok) {
+        if (json.shortages) {
+          setAvail(prev => ({ ...(prev || {}), can_produce: false, shortages: json.shortages, materials: json.materials || prev?.materials }));
+          setShowShortageModal(true);
+        } else {
+          notify(errorMsg || L('تعذر بدء التصنيع', 'Blocked'));
+        }
+        setLaunching(false);
+        return;
+      }
+      notify(L(`تم إطلاق التشغيلة ${json.batch_number} بنجاح!`, `Batch ${json.batch_number} launched!`));
+      setLaunching(false);
+      setShowDetailModal(false);
+      onLaunchBatch && onLaunchBatch(json.batch_number);
+    } catch (e) {
+      notify(L('تعذر الاتصال بالسيرفر', 'Network error'));
+      setLaunching(false);
+    }
+  };
 
-  // Scale multiplier
-  const scaleMultiplier = scaledBatchSize / (form.targetBatchSize || 1000.00);
+  const handleCreateFormula = async (e) => {
+    e.preventDefault();
+    try {
+      const validLines = (newFormula.lines || []).filter(l => l.item_id && Number(l.percentage) > 0).map(l => ({
+        phase: l.phase || 'Phase 1',
+        item_id: Number(l.item_id),
+        percentage: Number(l.percentage),
+        target_temp: l.target_temp || '',
+        notes: l.notes || '',
+      }));
+      const autoInstructions = validLines.map((l, idx) => {
+        const itemObj = items.find(it => String(it.id) === String(l.item_id));
+        const name = itemObj ? itemObj.name : `#${l.item_id}`;
+        const tempPart = l.target_temp ? ` (${l.target_temp})` : '';
+        const notePart = l.notes ? ` — ${l.notes}` : '';
+        return `${idx + 1}. [${l.phase}] ${name} (${l.percentage}%)${tempPart}${notePart}`;
+      });
+      const validSpecs = (newFormula.qc_specs || []).filter(s => (s.parameter_name || '').trim() !== '').map(s => ({
+        parameter_name: s.parameter_name.trim(),
+        min_spec: (s.min_spec || '').trim(),
+        max_spec: (s.max_spec || '').trim(),
+      }));
+      const isEdit = Boolean(editingCode);
+      const url = isEdit ? `/api/v1/formulations/${encodeURIComponent(editingCode)}` : '/api/v1/formulations';
+      const { ok, data: json, errorMsg } = await apiJson(url, {
+        method: isEdit ? 'PUT' : 'POST',
+        body: JSON.stringify({
+          product_name: newFormula.product_name,
+          category: newFormula.category,
+          target_batch_size: Number(newFormula.target_batch_size),
+          standard_units: Number(newFormula.standard_units) > 0 ? Number(newFormula.standard_units) : null,
+          qc_specs: validSpecs,
+          lines: validLines,
+          instructions: autoInstructions,
+        }),
+      });
+      if (ok && json.code) {
+        notify(isEdit ? L('تم تحديث التركيبة بنجاح', 'Formula updated') : L('تم إنشاء التركيبة وخطواتها بنجاح', 'Formula & steps created'));
+        setShowNewFormulaModal(false);
+        setEditingCode(null);
+        setEntryMode('pct');
+        setNewFormula({
+          product_name: '',
+          category: 'Skincare',
+          target_batch_size: 100,
+          standard_units: 100,
+          qc_specs: [{ parameter_name: '', min_spec: '', max_spec: '' }],
+          lines: [{ phase: 'Phase 1', item_id: '', percentage: 50, weight_kg: 50, target_temp: '', notes: '' }],
+        });
+        openProductModal(json.code);
+      } else {
+        notify(errorMsg || L('تعذر حفظ التركيبة', 'Failed'));
+      }
+    } catch (err) {
+      notify(L('تعذر الاتصال بالسيرفر', 'Network error'));
+    }
+  };
 
-  // Filter lines
-  const filteredLines = form.lines.filter(l => {
-    const matchesPhase = phaseFilter === 'ALL' || l.phase === phaseFilter;
-    const q = tableSearch.toLowerCase();
-    const matchesSearch = !q || 
-      l.inci.toLowerCase().includes(q) || 
-      l.tech.toLowerCase().includes(q) || 
-      l.item_code.toLowerCase().includes(q) ||
-      l.function.toLowerCase().includes(q) ||
-      l.cas_number.toLowerCase().includes(q);
-    return matchesPhase && matchesSearch;
+  const handleAddLine = async (e) => {
+    e.preventDefault();
+    if (!data?.code) return;
+    try {
+      const { ok, errorMsg } = await apiJson(`/api/v1/formulations/${encodeURIComponent(data.code)}/lines`, {
+        method: 'POST',
+        body: JSON.stringify({
+          ...lineForm,
+          item_id: Number(lineForm.item_id),
+          percentage: Number(lineForm.percentage),
+        }),
+      });
+      if (!ok) { notify(errorMsg || L('تعذر إضافة المكون', 'Failed to add ingredient')); return; }
+      notify(L('تم إضافة الخطوة للتركيبة بنجاح', 'Step added to formula'));
+      setShowAddLineModal(false);
+      setLineForm({ phase: 'Phase 1', item_id: '', percentage: 10, function: '', target_temp: '', notes: '' });
+      loadFormula(data.code, true);
+    } catch (err) {
+      notify(L('تعذر الاتصال بالسيرفر', 'Network error'));
+    }
+  };
+
+  if (loading || !data?.code) return <Loader text={L('جاري تحميل التركيبات...', 'Loading formulas...')}/>;
+
+  const formula = data;
+  const allFormulas = data.allFormulations || [];
+  const categories = ['all', ...Array.from(new Set(allFormulas.map(f => f.category || 'Cosmetics')))];
+
+  const filteredFormulas = allFormulas.filter(f => {
+    const name = (f.product_name || f.productName || '').toLowerCase();
+    const fCode = (f.code || '').toLowerCase();
+    const cat = f.category || 'Cosmetics';
+    const matchSearch = !search || name.includes(search.toLowerCase()) || fCode.includes(search.toLowerCase());
+    const matchCat = catFilter === 'all' || cat === catFilter;
+    return matchSearch && matchCat;
   });
 
-  // Recalculated total cost for the current scaled batch
-  const currentScaledTotalCost = form.lines.reduce((acc, l) => {
-    const scaledQty = (l.percentage / 100.0) * scaledBatchSize;
-    return acc + (scaledQty * l.cost_per_unit);
-  }, 0);
+  const totalPages = Math.max(1, Math.ceil(filteredFormulas.length / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const pagedFormulas = filteredFormulas.slice((safePage - 1) * pageSize, safePage * pageSize);
 
-  const costPerKg = scaledBatchSize > 0 ? (currentScaledTotalCost / scaledBatchSize).toFixed(2) : '0.00';
-  const costPerUnit = ((costPerKg * 0.05) + 0.65).toFixed(2); // 50ml + jar
-
-  const handleConfirmLaunch = () => {
-    fetch(`/api/v1/formulations/${form.code}/create-batch`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ target_size: scaledBatchSize, line_code: launchLine })
-    })
-    .then(res => res.json())
-    .then(data => {
-      setLaunchModal(false);
-      notify(data.message);
-      if (onLaunchBatch) onLaunchBatch(data.batch_number);
-    })
-    .catch(err => {
-      notify('Error launching batch: ' + err.message);
-    });
-  };
-
-  // Template Presets
-  const loadTemplate = (type) => {
-    if (type === 'cream') {
-      setNfName('Hydra-Luxe Botanical Face Cream 50ml');
-      setNfCategory('Skincare');
-      setNfLines([
-        { phase: 'A', item_name: 'Purified Water EP/USP', item_code: 'RM-00001', inci_name: 'Aqua', function: 'Solvent', percentage: 67.5, cost_per_unit: 0.15 },
-        { phase: 'A', item_name: 'Vegetable Glycerin 99.5%', item_code: 'RM-00002', inci_name: 'Glycerin', function: 'Humectant', percentage: 5.0, cost_per_unit: 2.80 },
-        { phase: 'A', item_name: 'Niacinamide USP (Vitamin B3)', item_code: 'RM-00003', inci_name: 'Niacinamide', function: 'Active', percentage: 4.0, cost_per_unit: 14.50 },
-        { phase: 'A', item_name: 'Xanthan Gum Transparent', item_code: 'RM-00004', inci_name: 'Xanthan Gum', function: 'Thickener', percentage: 0.5, cost_per_unit: 12.00 },
-        { phase: 'B', item_name: 'Cetearyl Alcohol (Lanette O)', item_code: 'RM-00005', inci_name: 'Cetearyl Alcohol', function: 'Emulsifier', percentage: 6.0, cost_per_unit: 4.20 },
-        { phase: 'B', item_name: 'Caprylic/Capric Triglyceride (MCT)', item_code: 'RM-00006', inci_name: 'Caprylic/Capric Triglyceride', function: 'Emollient', percentage: 8.0, cost_per_unit: 6.50 },
-        { phase: 'B', item_name: 'Organic Shea Butter Refined', item_code: 'RM-00007', inci_name: 'Butyrospermum Parkii Butter', function: 'Emollient', percentage: 5.0, cost_per_unit: 9.80 },
-        { phase: 'C', item_name: 'Retinol 10% Encapsulated', item_code: 'RM-00008', inci_name: 'Retinol', function: 'Active', percentage: 2.0, cost_per_unit: 120.00 },
-        { phase: 'C', item_name: 'Euxyl PE 9010 Preservative', item_code: 'RM-00009', inci_name: 'Phenoxyethanol', function: 'Preservative', percentage: 1.0, cost_per_unit: 16.50 },
-        { phase: 'C', item_name: 'Signature Fragrance Bloom', item_code: 'RM-00010', inci_name: 'Parfum', function: 'Fragrance', percentage: 1.0, cost_per_unit: 45.00 },
-      ]);
-    } else if (type === 'serum') {
-      setNfName('Vitamin C 15% & Hyaluronic Radiance Serum 30ml');
-      setNfCategory('Skincare');
-      setNfLines([
-        { phase: 'A', item_name: 'Purified Water EP/USP', item_code: 'RM-00001', inci_name: 'Aqua', function: 'Solvent', percentage: 68.0, cost_per_unit: 0.15 },
-        { phase: 'A', item_name: 'Vegetable Glycerin 99.5%', item_code: 'RM-00002', inci_name: 'Glycerin', function: 'Humectant', percentage: 7.0, cost_per_unit: 2.80 },
-        { phase: 'A', item_name: 'Sodium Hyaluronate Multi-Molecular', item_code: 'RM-00011', inci_name: 'Sodium Hyaluronate', function: 'Active', percentage: 2.0, cost_per_unit: 85.00 },
-        { phase: 'B', item_name: 'Ascorbyl Glucoside (Stable Vit C)', item_code: 'RM-00012', inci_name: 'Ascorbyl Glucoside', function: 'Active', percentage: 15.0, cost_per_unit: 48.00 },
-        { phase: 'B', item_name: 'Ferulic Acid 98%', item_code: 'RM-00013', inci_name: 'Ferulic Acid', function: 'Antioxidant', percentage: 0.5, cost_per_unit: 95.00 },
-        { phase: 'C', item_name: 'Euxyl PE 9010 Preservative', item_code: 'RM-00009', inci_name: 'Phenoxyethanol', function: 'Preservative', percentage: 1.0, cost_per_unit: 16.50 },
-        { phase: 'C', item_name: 'Citric Acid / Sodium Citrate Buffer', item_code: 'RM-00014', inci_name: 'Citric Acid', function: 'pH Buffer', percentage: 6.5, cost_per_unit: 3.50 },
-      ]);
-    } else if (type === 'micellar') {
-      setNfName('Gentle Purifying Micellar Cleanser 200ml');
-      setNfCategory('Cleansers');
-      setNfLines([
-        { phase: 'A', item_name: 'Purified Water EP/USP', item_code: 'RM-00001', inci_name: 'Aqua', function: 'Solvent', percentage: 88.0, cost_per_unit: 0.15 },
-        { phase: 'A', item_name: 'Hexylene Glycol', item_code: 'RM-00015', inci_name: 'Hexylene Glycol', function: 'Humectant', percentage: 3.5, cost_per_unit: 4.80 },
-        { phase: 'A', item_name: 'Glycerin 99.5%', item_code: 'RM-00002', inci_name: 'Glycerin', function: 'Humectant', percentage: 3.0, cost_per_unit: 2.80 },
-        { phase: 'B', item_name: 'Poloxamer 184 (Mild Micellar Surfactant)', item_code: 'RM-00016', inci_name: 'Poloxamer 184', function: 'Surfactant', percentage: 3.5, cost_per_unit: 14.00 },
-        { phase: 'C', item_name: 'Disodium Cocoamphodiacetate', item_code: 'RM-00017', inci_name: 'Disodium Cocoamphodiacetate', function: 'Surfactant', percentage: 1.0, cost_per_unit: 7.20 },
-        { phase: 'C', item_name: 'Euxyl PE 9010 Preservative', item_code: 'RM-00009', inci_name: 'Phenoxyethanol', function: 'Preservative', percentage: 1.0, cost_per_unit: 16.50 },
-      ]);
-    } else if (type === 'empty') {
-      setNfLines([
-        { phase: 'A', item_name: '', item_code: '', inci_name: '', function: 'Solvent', percentage: 0, cost_per_unit: 0 }
-      ]);
-    }
-  };
-
-  const handleNfLineChange = (index, field, value) => {
-    const updated = [...nfLines];
-    updated[index] = { ...updated[index], [field]: value };
-    setNfLines(updated);
-  };
-
-  const handleAddNfLine = () => {
-    setNfLines([
-      ...nfLines,
-      { phase: 'B', item_name: '', item_code: '', inci_name: '', function: 'Active', percentage: 1.0, cost_per_unit: 5.0 }
-    ]);
-  };
-
-  const handleRemoveNfLine = (index) => {
-    setNfLines(nfLines.filter((_, i) => i !== index));
-  };
-
-  const nfTotalPercentage = nfLines.reduce((acc, l) => acc + (parseFloat(l.percentage) || 0), 0);
-  const nfTotalBatchCost = nfLines.reduce((acc, l) => {
-    const qty = ((parseFloat(l.percentage) || 0) / 100.0) * nfBatchSize;
-    return acc + (qty * (parseFloat(l.cost_per_unit) || 0));
-  }, 0);
-  const nfCostPerKg = nfBatchSize > 0 ? (nfTotalBatchCost / nfBatchSize).toFixed(2) : '0.00';
-  const nfCostPerUnit = ((parseFloat(nfCostPerKg) * 0.05) + 0.65).toFixed(2);
-
-  const handleSaveNewFormula = () => {
-    if (!nfName.trim()) {
-      notify('Please provide a Product Name');
-      return;
-    }
-    if (nfLines.length === 0) {
-      notify('Please add at least one ingredient line');
-      return;
-    }
-
-    fetch('/api/v1/formulations', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        code: nfCode,
-        product_name: nfName,
-        category: nfCategory,
-        version: 'v1.0',
-        target_batch_size: nfBatchSize,
-        author_name: nfAuthor,
-        ph_spec: nfPh,
-        viscosity_spec: nfViscosity,
-        density_spec: nfDensity,
-        lines: nfLines
-      })
-    })
-    .then(res => res.json())
-    .then(data => {
-      if (data.success) {
-        notify(data.message);
-        setNewFormulaModal(false);
-        setCurrentCode(data.code);
-        // Refresh
-        fetch(`/api/v1/formulations/${data.code}`)
-          .then(res => res.json())
-          .then(d => {
-            setForm(d);
-            setScaledBatchSize(d.targetBatchSize || 1000.00);
-          });
-      } else {
-        notify('Error: ' + (data.error || 'Failed to create formulation'));
-      }
-    })
-    .catch(err => notify('Error: ' + err.message));
-  };
-
-  const handleSaveSingleIngredient = () => {
-    if (!singleItemName.trim()) {
-      notify('Please enter an ingredient name');
-      return;
-    }
-    fetch(`/api/v1/formulations/${form.code}/lines`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        phase: singlePhase,
-        item_name: singleItemName,
-        item_code: singleItemCode,
-        percentage: parseFloat(singlePct) || 1.0,
-        function: singleFunction,
-        cost_per_unit: parseFloat(singleCost) || 5.0,
-      })
-    })
-    .then(res => res.json())
-    .then(data => {
-      notify(data.message);
-      setAddIngModal(false);
-      // Refresh formula
-      fetch(`/api/v1/formulations/${form.code}`)
-        .then(res => res.json())
-        .then(d => setForm(d));
-    })
-    .catch(err => notify('Error adding ingredient: ' + err.message));
-  };
+  const materials = avail?.materials || [];
+  const shortages = avail?.shortages || [];
+  const canProduce = avail?.can_produce;
 
   return (
-    <div>
-      {/* Header Card with Dropdown Formula Switcher & Actions */}
-      <div className="formula-header-card">
-        <div className="formula-top-row">
-          <div className="formula-title-area">
-            <div className="eyebrow">R&D · COSMETIC FORMULATION & LIFE-CYCLE MANAGEMENT</div>
-            <div className="formula-selector">
-              <select 
-                className="formula-dropdown" 
-                value={currentCode} 
-                onChange={e => setCurrentCode(e.target.value)}
-              >
-                {form.allFormulations && form.allFormulations.map(f => (
-                  <option key={f.code} value={f.code}>
-                    {f.code} · {f.product_name} ({f.version}) — {f.status}
-                  </option>
-                ))}
-              </select>
-              <Status type={form.status === 'Approved' ? 'approved' : 'warning'}>{form.status}</Status>
-              <span style={{ fontSize: '10px', background: '#e0e7ff', color: '#3730a3', padding: '3px 8px', borderRadius: '4px', fontWeight: 600 }}>
-                {form.category}
-              </span>
-            </div>
-            <p style={{ fontSize: '11px', color: '#64748b', marginTop: '4px' }}>
-              Author: <strong>{form.author}</strong> · Effective Date: <strong>{form.effectiveDate}</strong> · EU Cosmetics Regulation EC 1223/2009 & ISO 22716 Validated
-            </p>
-          </div>
-
-          <div className="header-actions">
-            <Button variant="primary" icon="plus" onClick={() => setNewFormulaModal(true)}>
-              + New Product Formulation (إضافة تركيبة جديدة)
-            </Button>
-            <Button variant="secondary" icon="printer" onClick={() => setPrintModal(true)}>
-              Print Master Sheet
-            </Button>
-            <Button variant="secondary" icon="plus" onClick={() => setNewRevisionModal(true)}>
-              New Revision
-            </Button>
-            <Button variant="success" icon="scale" onClick={() => setLaunchModal(true)}>
-              ⚡ Launch Production Batch (eBMR)
-            </Button>
-          </div>
+    <div className="page">
+      <div className="page-head">
+        <div>
+          <span className="eyebrow">{L('المرحلة ٣ من ٦', 'STAGE 3 OF 6')}</span>
+          <h1>{L('التركيبات وخطوات التصنيع', 'Formulas & Production Readiness')}</h1>
+          <p>{L('اضغط على أي منتج لعرض خطوات تحضيره، فحص رصيد خاماته، وإطلاق تشغيلة الإنتاج.', 'Click any product to view preparation steps, verify material stock, and launch a batch.')}</p>
         </div>
-
-        {/* KPI Banner */}
-        <div className="formula-kpi-bar">
-          <div>
-            <span>ACTIVE VERSION</span>
-            <strong>{form.version}</strong>
-            <small>21 CFR Part 11 Signed</small>
-          </div>
-          <div>
-            <span>BATCH SCALE WEIGHT</span>
-            <strong>{scaledBatchSize.toLocaleString()} kg</strong>
-            <small>{(scaledBatchSize / 0.05).toLocaleString()} Units (50ml)</small>
-          </div>
-          <div>
-            <span>FORMULA INTEGRITY</span>
-            <strong style={{ color: Math.abs(form.totalPercentage - 100) < 0.01 ? '#34d399' : '#f87171' }}>
-              {form.totalPercentage.toFixed(3)}%
-            </strong>
-            <small>GMP 100.000% Balance Check</small>
-          </div>
-          <div>
-            <span>ESTIMATED BATCH COST</span>
-            <strong style={{ color: '#38bdf8' }}>€{currentScaledTotalCost.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong>
-            <small>€{costPerKg} / kg raw material</small>
-          </div>
-          <div>
-            <span>EST. UNIT COST</span>
-            <strong>€{costPerUnit} / jar</strong>
-            <small>Includes €0.65 Packaging</small>
-          </div>
+        <div className="head-actions">
+          <button className="btn-primary" onClick={() => {
+            setEditingCode(null);
+            setEntryMode('pct');
+            setNewFormula({
+              product_name: '',
+              category: 'Skincare',
+              target_batch_size: 100,
+              standard_units: 100,
+              qc_specs: [{ parameter_name: '', min_spec: '', max_spec: '' }],
+              lines: [{ phase: 'Phase 1', item_id: '', percentage: 50, weight_kg: 50, target_temp: '', notes: '' }],
+            });
+            setShowNewFormulaModal(true);
+          }}>+ {L('تركيبة جديدة', 'New Formula')}</button>
         </div>
+      </div>
 
-        {/* Interactive Batch Scaler Toolbar */}
-        <div className="batch-scaler-wrap">
-          <span>⚡ Interactive Batch Scaler:</span>
-          <div className="scaler-btn-group">
-            {[100, 250, 500, 1000, 2000, 5000].map(size => (
-              <button 
-                key={size} 
-                className={`scale-chip ${scaledBatchSize === size ? 'active' : ''}`}
-                onClick={() => setScaledBatchSize(size)}
-              >
-                {size >= 1000 ? `${size / 1000}T Bulk` : `${size} kg`}
+      <CycleBar currentPage="formulation" navigate={navigate}/>
+
+      {/* Searchable, Filterable Products Table */}
+      <div className="card card-pad">
+        <div className="filter-toolbar">
+          <div className="filter-pills">
+            {categories.map(c => (
+              <button key={c} className={`btn-ghost ${catFilter === c ? 'active' : ''}`} onClick={() => setCatFilter(c)}>
+                {c === 'all' ? L(`الكل (${allFormulas.length})`, `All (${allFormulas.length})`) : c}
               </button>
             ))}
           </div>
-          <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <span style={{ fontSize: '10px', color: '#64748b' }}>Custom batch kg:</span>
-            <input 
-              type="number" 
-              className="custom-scale-input" 
-              value={scaledBatchSize} 
-              onChange={e => setScaledBatchSize(parseFloat(e.target.value) || 0)}
-            />
-            <span style={{ fontSize: '10px', fontWeight: 600 }}>kg</span>
-          </div>
+          <input
+            className="erp-input"
+            placeholder={L('بحث باسم المنتج أو الكود...', 'Search product name or code...')}
+            value={search}
+            onChange={e => setSearch(e.target.value)}
+            style={{ minWidth: 240 }}
+          />
         </div>
-      </div>
 
-      {/* Subtabs: Composition, SOP Instructions, Regulatory, Approvals */}
-      <div className="formula-subtabs">
-        <button className={`subtab-btn ${activeSubtab === 'composition' ? 'active' : ''}`} onClick={() => setActiveSubtab('composition')}>
-          <Icon name="boxes" size={15}/> Formula Composition & Warehouse Stock ({form.lines.length} Ingredients)
-        </button>
-        <button className={`subtab-btn ${activeSubtab === 'sop' ? 'active' : ''}`} onClick={() => setActiveSubtab('sop')}>
-          <Icon name="file" size={15}/> Manufacturing SOP & Reactor Profile ({form.instructions ? form.instructions.length : 0} Steps)
-        </button>
-        <button className={`subtab-btn ${activeSubtab === 'regulatory' ? 'active' : ''}`} onClick={() => setActiveSubtab('regulatory')}>
-          <Icon name="shield" size={15}/> EU Regulatory, CAS & Allergens
-        </button>
-        <button className={`subtab-btn ${activeSubtab === 'approvals' ? 'active' : ''}`} onClick={() => setActiveSubtab('approvals')}>
-          <Icon name="check" size={15}/> Electronic Signatures & Audit Trail ({form.approvals.length})
-        </button>
-      </div>
-
-      {/* SUBTAB 1: FORMULA COMPOSITION TABLE */}
-      {activeSubtab === 'composition' && (
-        <div className="formula-layout">
-          <div className="section-card">
-            {/* Table Filters */}
-            <div className="table-toolbar">
-              <div style={{ display: 'flex', gap: '6px' }}>
-                <button className={`filter-btn ${phaseFilter === 'ALL' ? 'active' : ''}`} onClick={() => setPhaseFilter('ALL')}>All Phases ({form.lines.length})</button>
-                <button className={`filter-btn ${phaseFilter === 'A' ? 'active' : ''}`} onClick={() => setPhaseFilter('A')}>Phase A · Aqueous</button>
-                <button className={`filter-btn ${phaseFilter === 'B' ? 'active' : ''}`} onClick={() => setPhaseFilter('B')}>Phase B · Lipid</button>
-                <button className={`filter-btn ${phaseFilter === 'C' ? 'active' : ''}`} onClick={() => setPhaseFilter('C')}>Phase C · Actives</button>
-              </div>
-
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <div className="search table-search">
-                  <Icon name="search" size={15}/>
-                  <input 
-                    placeholder="Filter by INCI, technical name, CAS, function..." 
-                    value={tableSearch} 
-                    onChange={e => setTableSearch(e.target.value)}
-                  />
-                </div>
-                <Button variant="secondary" icon="plus" onClick={() => setAddIngModal(true)}>
-                  + Add Ingredient
-                </Button>
-              </div>
-            </div>
-
-            {/* Main Composition Table */}
-            <div className="data-table-wrap">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Phase</th>
-                    <th>INCI Name & CAS</th>
-                    <th>Technical Trade Name</th>
-                    <th>Function</th>
-                    <th className="number">% w/w</th>
-                    <th className="number">Scale Qty ({scaledBatchSize} kg)</th>
-                    <th className="number">Cost (€)</th>
-                    <th>Live Warehouse Stock</th>
-                    <th style={{ textAlign: 'right' }}>Action</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {filteredLines.map((l, i) => {
-                    const scaledQty = (l.percentage / 100.0) * scaledBatchSize;
-                    const rowCost = scaledQty * l.cost_per_unit;
-                    return (
-                      <tr key={i}>
-                        <td>
-                          <span className={`phase-badge phase-${l.phase.toLowerCase()}`}>{l.phase}</span>
-                        </td>
-                        <td>
-                          <strong>{l.inci}</strong>
-                          <div style={{ fontSize: '8px', color: '#64748b', marginTop: '1px' }}>CAS: {l.cas_number}</div>
-                        </td>
-                        <td>
-                          <span>{l.tech}</span>
-                          <div style={{ fontSize: '8px', color: '#94a3b8' }}><code>{l.item_code}</code></div>
-                        </td>
-                        <td>
-                          <span style={{ fontSize: '9px', background: '#f1f5f9', padding: '2px 6px', borderRadius: '4px', fontWeight: 600 }}>
-                            {l.function}
-                          </span>
-                        </td>
-                        <td className="number" style={{ fontWeight: 600 }}>
-                          {parseFloat(l.percentage).toFixed(3)}%
-                        </td>
-                        <td className="number">
-                          <strong style={{ color: '#0f172a', fontSize: '12px' }}>{scaledQty.toFixed(2)}</strong> kg
-                          <div style={{ fontSize: '7px', color: '#64748b' }}>Temp: {l.target_temp}</div>
-                        </td>
-                        <td className="number">
-                          <div style={{ fontWeight: 600 }}>€{rowCost.toFixed(2)}</div>
-                          <small style={{ fontSize: '7px', color: '#64748b' }}>€{l.cost_per_unit.toFixed(2)}/kg</small>
-                        </td>
-                        <td>
-                          <span className={`stock-indicator stock-${l.stock.status === 'Sufficient' ? 'sufficient' : l.stock.status === 'Low Stock' ? 'low' : 'out'}`}>
-                            {l.stock.status === 'Sufficient' ? '✓ ' : '⚠ '} {l.stock.status} ({l.stock.approved} kg)
-                          </span>
-                          <div style={{ fontSize: '8px', color: '#475569', marginTop: '2px' }}>
-                            Lot: <button className="lot-link" onClick={() => onOpenLot && onOpenLot(l.stock.lot_number)}>{l.stock.lot_number}</button>
-                          </div>
-                        </td>
-                        <td style={{ textAlign: 'right' }}>
-                          <button 
-                            className="btn btn-secondary" 
-                            style={{ height: '24px', padding: '0 6px', fontSize: '8px' }}
-                            title="Inspect lot stock in warehouse"
-                            onClick={() => onOpenLot && onOpenLot(l.stock.lot_number)}
-                          >
-                            View Lot
-                          </button>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-                <tfoot>
-                  <tr style={{ background: '#f8fafc', fontWeight: 700, borderTop: '2px solid #cbd5e1' }}>
-                    <td colSpan={4} style={{ padding: '12px 14px' }}>
-                      TOTAL FORMULA BATCH ACCUMULATION (ISO 22716 VERIFIED)
-                    </td>
-                    <td className="number" style={{ color: '#047857' }}>
-                      {form.totalPercentage.toFixed(3)}%
-                    </td>
-                    <td className="number" style={{ fontSize: '13px' }}>
-                      {scaledBatchSize.toFixed(2)} kg
-                    </td>
-                    <td className="number" style={{ fontSize: '13px', color: '#2563eb' }}>
-                      €{currentScaledTotalCost.toFixed(2)}
-                    </td>
-                    <td colSpan={2} style={{ fontSize: '9px', color: '#047857' }}>
-                      ✓ All Raw Material Lots Validated
-                    </td>
-                  </tr>
-                </tfoot>
-              </table>
-            </div>
-          </div>
-
-          {/* Sidebar with Phase Breakdown & QC Specs */}
-          <aside style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-            <div className="section-card" style={{ padding: '16px' }}>
-              <h3 style={{ fontSize: '12px', fontWeight: 700, marginBottom: '10px' }}>Target QC Physical Specs</h3>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', fontSize: '11px' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: '1px solid #f1f5f9', paddingBottom: '6px' }}>
-                  <span style={{ color: '#64748b' }}>Target pH @ 25°C:</span>
-                  <strong>{form.phSpec}</strong>
-                </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: '1px solid #f1f5f9', paddingBottom: '6px' }}>
-                  <span style={{ color: '#64748b' }}>Viscosity @ 25°C:</span>
-                  <strong>{form.viscositySpec}</strong>
-                </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: '1px solid #f1f5f9', paddingBottom: '6px' }}>
-                  <span style={{ color: '#64748b' }}>Density @ 20°C:</span>
-                  <strong>{form.densitySpec}</strong>
-                </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', paddingBottom: '6px' }}>
-                  <span style={{ color: '#64748b' }}>Microbiology:</span>
-                  <strong style={{ color: '#047857' }}>&lt; 100 CFU/g (ISO 17516)</strong>
-                </div>
-              </div>
-            </div>
-
-            <div className="section-card" style={{ padding: '16px' }}>
-              <h3 style={{ fontSize: '12px', fontWeight: 700, marginBottom: '10px' }}>Phase Weight Breakdown</h3>
-              {['A', 'B', 'C'].map(p => {
-                const phaseLines = form.lines.filter(l => l.phase === p);
-                const phasePct = phaseLines.reduce((acc, l) => acc + l.percentage, 0);
-                const phaseKg = (phasePct / 100) * scaledBatchSize;
-                return (
-                  <div key={p} style={{ marginBottom: '10px' }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '10px', marginBottom: '3px' }}>
-                      <span>Phase {p} ({p === 'A' ? 'Aqueous' : p === 'B' ? 'Lipid' : 'Cool Down'})</span>
-                      <strong>{phaseKg.toFixed(1)} kg ({phasePct.toFixed(1)}%)</strong>
-                    </div>
-                    <div style={{ height: '6px', background: '#f1f5f9', borderRadius: '4px', overflow: 'hidden' }}>
-                      <div style={{ height: '100%', width: `${phasePct}%`, background: p === 'A' ? '#3b82f6' : p === 'B' ? '#a855f7' : '#f59e0b' }}/>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-
-            <div className="section-card" style={{ padding: '16px', background: '#f0fdf4', borderColor: '#bbf7d0' }}>
-              <div style={{ display: 'flex', gap: '8px', alignItems: 'center', marginBottom: '8px' }}>
-                <Icon name="check" size={16}/>
-                <strong style={{ fontSize: '11px', color: '#166534' }}>Inventory Feasibility</strong>
-              </div>
-              <p style={{ fontSize: '10px', color: '#15803d', lineHeight: '1.4' }}>
-                All raw material lots required for <strong>{scaledBatchSize} kg</strong> are present in warehouse. Production batch can be safely dispensed.
-              </p>
-              <Button variant="success" icon="scale" style={{ width: '100%', marginTop: '10px' }} onClick={() => setLaunchModal(true)}>
-                Schedule Batch Now
-              </Button>
-            </div>
-          </aside>
-        </div>
-      )}
-
-      {/* SUBTAB 2: MANUFACTURING SOP INSTRUCTIONS */}
-      {activeSubtab === 'sop' && (
-        <div className="section-card" style={{ padding: '24px' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '18px' }}>
-            <div>
-              <h2 style={{ fontSize: '15px' }}>Master Manufacturing SOP & Temperature Profile</h2>
-              <p style={{ fontSize: '11px', color: '#64748b' }}>SOP-MFG-042: Step-by-step compounding protocol for {form.productName}</p>
-            </div>
-            <div className="live-pill"><span/> Vacuum Homogenizer L01 Ready</div>
-          </div>
-
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-            {form.instructions && form.instructions.map(inst => (
-              <div key={inst.step} style={{ border: '1px solid #e2e8f0', borderRadius: '8px', padding: '16px', background: '#fafafa', display: 'flex', gap: '16px' }}>
-                <div style={{ width: '36px', height: '36px', borderRadius: '50%', background: '#1e293b', color: 'white', display: 'grid', placeItems: 'center', fontWeight: 'bold', fontSize: '14px', flexShrink: 0 }}>
-                  {inst.step}
-                </div>
-                <div style={{ flex: 1 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
-                    <h4 style={{ fontSize: '13px', color: '#0f172a' }}>{inst.phase}</h4>
-                    <span style={{ fontSize: '10px', fontWeight: 'bold', background: '#e0e7ff', color: '#3730a3', padding: '2px 8px', borderRadius: '4px' }}>
-                      Target Temp: {inst.temp}
-                    </span>
-                  </div>
-                  <p style={{ fontSize: '11px', color: '#334155', lineHeight: '1.5' }}>{inst.text}</p>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* SUBTAB 3: REGULATORY & ALLERGENS */}
-      {activeSubtab === 'regulatory' && (
-        <div className="section-card" style={{ padding: '24px' }}>
-          <h2 style={{ fontSize: '15px', marginBottom: '4px' }}>EU Cosmetic Regulation (EC 1223/2009) & Allergen Dossier</h2>
-          <p style={{ fontSize: '11px', color: '#64748b', marginBottom: '16px' }}>Product Information File (PIF) Safety Assessment Checklist</p>
-
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '14px', marginBottom: '20px' }}>
-            <div style={{ padding: '14px', border: '1px solid #cbd5e1', borderRadius: '8px', background: '#f8fafc' }}>
-              <span style={{ fontSize: '9px', fontWeight: 'bold', color: '#64748b' }}>SAFETY ASSESSMENT (CPSR)</span>
-              <div style={{ fontSize: '13px', fontWeight: 'bold', color: '#047857', marginTop: '4px' }}>✓ Approved Part A & B</div>
-              <small style={{ fontSize: '8px', color: '#64748b' }}>Assessor: Dr. A. Lombardi (Eurotox)</small>
-            </div>
-            <div style={{ padding: '14px', border: '1px solid #cbd5e1', borderRadius: '8px', background: '#f8fafc' }}>
-              <span style={{ fontSize: '9px', fontWeight: 'bold', color: '#64748b' }}>PRESERVATIVE CHALLENGE (ISO 11930)</span>
-              <div style={{ fontSize: '13px', fontWeight: 'bold', color: '#047857', marginTop: '4px' }}>✓ Passed (Log 4 Reduction)</div>
-              <small style={{ fontSize: '8px', color: '#64748b' }}>Euxyl PE 9010 @ 1.00%</small>
-            </div>
-            <div style={{ padding: '14px', border: '1px solid #cbd5e1', borderRadius: '8px', background: '#f8fafc' }}>
-              <span style={{ fontSize: '9px', fontWeight: 'bold', color: '#64748b' }}>CPNP NOTIFICATION PORTAL</span>
-              <div style={{ fontSize: '13px', fontWeight: 'bold', color: '#2563eb', marginTop: '4px' }}>CPNP # 3948210</div>
-              <small style={{ fontSize: '8px', color: '#64748b' }}>Valid in 27 EU Member States</small>
-            </div>
-          </div>
-
-          <h3 style={{ fontSize: '12px', fontWeight: 700, marginBottom: '8px' }}>EU 26 Fragrance Allergens Breakdown</h3>
-          <table className="data-table" style={{ border: '1px solid #e2e8f0' }}>
+        <div className="table-wrap">
+          <table>
             <thead>
               <tr>
-                <th>Raw Material</th>
-                <th>INCI Name</th>
-                <th>Declared Fragrance Allergens</th>
-                <th>Concentration in Product</th>
-                <th>Labeling Requirement</th>
+                <th>{L('الكود', 'Code')}</th>
+                <th>{L('اسم المنتج', 'Product Name')}</th>
+                <th>{L('التصنيف', 'Category')}</th>
+                <th>{L('الحجم القياسي', 'Standard Batch')}</th>
+                <th>{L('الإصدار', 'Version')}</th>
+                <th>{L('الحالة', 'Status')}</th>
+                <th>{L('إجراء', 'Actions')}</th>
               </tr>
             </thead>
             <tbody>
-              {form.lines.map((l, idx) => (
-                <tr key={idx}>
-                  <td><strong>{l.tech}</strong></td>
-                  <td>{l.inci}</td>
-                  <td>{l.allergens}</td>
-                  <td>{l.allergens !== 'None' ? `${(l.percentage * 0.05).toFixed(3)}%` : '0.00%'}</td>
+              {pagedFormulas.length === 0 ? (
+                <tr><td colSpan="7" style={{ textAlign: 'center', color: 'var(--slate-400)', padding: 24 }}>{L('لا توجد منتجات مطابقة للبحث', 'No matching products')}</td></tr>
+              ) : pagedFormulas.map(f => (
+                <tr key={f.code} style={{ cursor: 'pointer' }} onClick={() => openProductModal(f.code)}>
+                  <td><strong>{f.code}</strong></td>
+                  <td><strong>{f.product_name || f.productName}</strong></td>
+                  <td>{f.category || 'Cosmetics'}</td>
                   <td>
-                    <Status type={l.allergens === 'None' ? 'approved' : 'warning'}>
-                      {l.allergens === 'None' ? 'Not Required' : 'Must Declare on Box'}
-                    </Status>
+                    {Number(f.target_batch_size || 1000).toLocaleString()} kg
+                    {f.standard_units && <div style={{ fontSize: 11, color: 'var(--gold-dark)', fontWeight: 700 }}>{Number(f.standard_units).toLocaleString()} {L('قطعة', 'pcs')}</div>}
+                  </td>
+                  <td>{f.version || 'v1.0'}</td>
+                  <td><Status type={f.status === 'Approved' ? 'approved' : 'warning'}>{f.status || 'Approved'}</Status></td>
+                  <td onClick={e => e.stopPropagation()}>
+                    <button className="btn-primary" style={{ padding: '5px 12px', fontSize: 12 }} onClick={() => openProductModal(f.code)}>
+                      {L('عرض خطوات التحضير والتصنيع', 'View Steps & Manufacture')}
+                    </button>
                   </td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
-      )}
 
-      {/* SUBTAB 4: APPROVAL WORKFLOW & AUDIT TRAIL */}
-      {activeSubtab === 'approvals' && (
-        <div className="section-card" style={{ padding: '24px' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
-            <div>
-              <h2 style={{ fontSize: '15px' }}>21 CFR Part 11 Electronic Signature Log</h2>
-              <p style={{ fontSize: '11px', color: '#64748b' }}>Tamper-evident audit trail for revision {form.version}</p>
-            </div>
-            <div style={{ fontSize: '9px', background: '#f1f5f9', padding: '4px 8px', borderRadius: '4px', fontFamily: 'monospace' }}>
-              SHA-256: 8a4f9b2c7e108849c90f...
+        {totalPages > 1 && (
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border)', fontSize: 12 }}>
+            <span style={{ color: 'var(--slate-500)' }}>
+              {L(`صفحة ${safePage} من ${totalPages} (${filteredFormulas.length} منتج)`, `Page ${safePage} of ${totalPages} (${filteredFormulas.length} products)`)}
+            </span>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button className="btn-ghost" disabled={safePage <= 1} onClick={() => setPage(p => Math.max(1, p - 1))}>{L('← السابق', '← Prev')}</button>
+              <button className="btn-ghost" disabled={safePage >= totalPages} onClick={() => setPage(p => Math.min(totalPages, p + 1))}>{L('التالي →', 'Next →')}</button>
             </div>
           </div>
+        )}
+      </div>
 
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-            {form.approvals.map((app, idx) => (
-              <div key={idx} style={{ display: 'flex', alignItems: 'center', gap: '14px', border: '1px solid #e2e8f0', padding: '14px', borderRadius: '8px', background: '#fafafa' }}>
-                <div style={{ width: '38px', height: '38px', borderRadius: '50%', background: '#d1fae5', color: '#047857', display: 'grid', placeItems: 'center', fontWeight: 'bold' }}>
-                  {app.initials}
-                </div>
-                <div style={{ flex: 1 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                    <strong style={{ fontSize: '12px' }}>{app.name}</strong>
-                    <span style={{ fontSize: '9px', color: '#64748b' }}>{app.signedAt}</span>
+      {/* Product Prep Steps, Material Check & Launch Modal */}
+      {showDetailModal && (
+        <div className="modal-backdrop" onClick={() => setShowDetailModal(false)}>
+          <div className="modal" onClick={e => e.stopPropagation()} style={{ maxWidth: 880 }}>
+            <div className="modal-head">
+              <div>
+                <h3 style={{ margin: 0 }}>{formula.productName || formula.product_name} <small style={{ opacity: 0.65, fontSize: 12 }}>({formula.code})</small></h3>
+              </div>
+              <button type="button" onClick={() => setShowDetailModal(false)}>✕</button>
+            </div>
+
+            <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              {modalLoading ? (
+                <Loader text={L('جاري تحميل خطوات التحضير وفحص المخزن...', 'Loading formula steps & checking stock...')}/>
+              ) : (
+                <>
+                  {/* Batch Size, Scaling Multiplier, Units Yield & Launch Strip */}
+                  {(() => {
+                    const baseSz = Number(formula.targetBatchSize || 100);
+                    const stdUnits = Number(formula.standardUnits || 0);
+                    const mult = baseSz > 0 ? Math.round((Number(targetSize || 0) / baseSz) * 100) / 100 : 1;
+                    return (
+                  <div style={{ padding: '12px 14px', background: 'var(--stone-50, #f8fafc)', borderRadius: 10, border: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--stone-600)' }}>
+                          {L('مضاعفة التشغيلة:', 'Scale Batch:')}
+                        </span>
+                        {[
+                          [0.5, L('×0.5 نصف', '×0.5')],
+                          [1, L('×1 قياسي', '×1 Std')],
+                          [2, L('×2 الضعف', '×2 Double')],
+                          [3, L('×3', '×3')],
+                          [5, L('×5', '×5')],
+                        ].map(([m, lbl]) => {
+                          const active = Math.abs(mult - m) < 0.01;
+                          return (
+                            <button
+                              key={m}
+                              type="button"
+                              className={`btn-ghost ${active ? 'active' : ''}`}
+                              style={{ padding: '4px 10px', height: 28, fontSize: 11.5 }}
+                              onClick={() => recheckAvailability(Math.round(baseSz * m * 1000) / 1000)}
+                            >
+                              {lbl}
+                            </button>
+                          );
+                        })}
+                        <span className="badge" style={{ fontSize: 11 }}>
+                          {L(`المعامل الحالي: ×${mult}`, `Factor: ×${mult}`)}
+                        </span>
+                      </div>
+                      <span style={{ fontSize: 11.5, color: 'var(--stone-500)' }}>
+                        {L(`القياسي: ${baseSz} كجم`, `Base: ${baseSz} kg`)}
+                        {stdUnits > 0 ? ` · ${stdUnits} ${L('قطعة', 'pcs')}` : ''}
+                      </span>
+                    </div>
+
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                        {stdUnits > 0 && (
+                          <label style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                            {L('العدد المطلوب (قطعة):', 'Order Qty (pcs):')}
+                            <input
+                              type="number"
+                              min="1"
+                              value={desiredUnits}
+                              onChange={e => handleScaleByUnits(e.target.value)}
+                              style={{ width: 90, padding: '5px 8px', borderRadius: 6, border: '1px solid var(--gold-border)', fontWeight: 700 }}
+                            />
+                          </label>
+                        )}
+                        <label style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          {L('وزن الخلطة (كجم):', 'Batch Weight (kg):')}
+                          <input type="number" min="0.1" step="0.1" value={targetSize} onChange={e => recheckAvailability(e.target.value)} style={{ width: 90, padding: '5px 8px', borderRadius: 6, border: '1px solid var(--border)', fontWeight: 700 }}/>
+                        </label>
+                        <label style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          {L('خط الإنتاج:', 'Line:')}
+                          <select value={lineCode} onChange={e => setLineCode(e.target.value)} style={{ padding: '5px 10px', borderRadius: 6, border: '1px solid var(--border)', fontSize: 12 }}>
+                            <option value="L01">{L('خط إنتاج ١ (L01)', 'Production Line 1 (L01)')}</option>
+                            <option value="L02">{L('خط إنتاج ٢ (L02)', 'Production Line 2 (L02)')}</option>
+                            <option value="L03">{L('خط إنتاج ٣ (L03)', 'Production Line 3 (L03)')}</option>
+                          </select>
+                        </label>
+                      </div>
+
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        {formula.status !== 'Approved' ? (
+                          <>
+                            <Status type="warning">{formula.status}</Status>
+                            <button
+                              className="btn-primary"
+                              onClick={async () => {
+                                const { ok, errorMsg } = await apiJson(`/api/v1/formulations/${encodeURIComponent(formula.code)}/approve`, { method: 'POST' });
+                                if (!ok) { notify(errorMsg); return; }
+                                notify(L('تم اعتماد التركيبة للتصنيع ✓', 'Formula approved for production ✓'));
+                                loadFormula(formula.code, true);
+                              }}
+                            >
+                              ✓ {L('اعتماد التركيبة (QA)', 'QA Approve Formula')}
+                            </button>
+                          </>
+                        ) : materials.length === 0 ? (
+                          <>
+                            <Status type="warning">{L('التركيبة بدون مكونات بعد', 'No ingredients yet')}</Status>
+                            <button className="btn-primary" onClick={() => setShowAddLineModal(true)}>
+                              + {L('إضافة مكونات للتركيبة', 'Add Ingredients')}
+                            </button>
+                          </>
+                        ) : canProduce ? (
+                          <>
+                            <Status type="approved">{L('جاهز للتصنيع ✓', 'Ready ✓')}</Status>
+                            <button className="btn-primary" disabled={launching} onClick={handleLaunchBatch}>
+                              {launching ? L('جاري الإطلاق...', 'Launching...') : L('إطلاق تشغيلة إنتاج ←', 'Launch Batch →')}
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <Status type="danger">{L(`غير جاهز · نقص في ${shortages.length} خامة`, `Shortage (${shortages.length})`)}</Status>
+                            <button className="btn-primary" style={{ background: 'var(--rose)', borderColor: 'var(--rose)' }} onClick={() => setShowShortageModal(true)}>
+                              {L('عرض تفاصيل النقص', 'View Shortage Details')}
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
                   </div>
-                  <div style={{ fontSize: '10px', color: '#4338ca', fontWeight: 600 }}>{app.role}</div>
-                  <p style={{ fontSize: '9px', color: '#64748b', marginTop: '2px' }}>
-                    "I verify under 21 CFR Part 11 that this formulation specification conforms to all quality and safety benchmarks."
-                  </p>
-                </div>
-                <Status type="approved">Validated</Status>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
+                    );
+                  })()}
 
-      {/* MODAL: Launch Production Batch */}
-      {launchModal && (
-        <div className="modal-overlay" onClick={() => setLaunchModal(false)}>
-          <div className="modal" style={{ maxWidth: '520px' }} onClick={e => e.stopPropagation()}>
-            <div className="modal-header">
-              <h2>Launch Production Batch (eBMR)</h2>
-              <button className="icon-button" onClick={() => setLaunchModal(false)}><Icon name="close" size={16}/></button>
-            </div>
-            <div className="modal-body">
-              <p style={{ fontSize: '12px', color: '#475569', marginBottom: '16px' }}>
-                This operation will schedule a new production batch for <strong>{form.productName}</strong> and automatically generate all shopfloor dispensing steps from this approved formula.
-              </p>
-
-              <div className="form-field">
-                <label>Target Batch Scale Size (kg)</label>
-                <input type="number" value={scaledBatchSize} onChange={e => setScaledBatchSize(parseFloat(e.target.value) || 0)}/>
-              </div>
-
-              <div className="form-field">
-                <label>Assigned Production Line</label>
-                <select value={launchLine} onChange={e => setLaunchLine(e.target.value)}>
-                  <option value="L01">Line L01 · Main Vacuum Homogenizer 1,000L (Creams & Emulsions)</option>
-                  <option value="L02">Line L02 · Hot Melt Kettle 500L (Lip Balms & Sticks)</option>
-                  <option value="L03">Line L03 · High Speed Agitator 500L (Concentrated Serums)</option>
-                  <option value="L04">Line L04 · Continuous Bulk Tank 2,000L (Cleansers & Toners)</option>
-                </select>
-              </div>
-
-              <div style={{ background: '#ecfdf5', border: '1px solid #a7f3d0', padding: '10px 12px', borderRadius: '6px', fontSize: '11px', color: '#065f46' }}>
-                ✓ <strong>FEFO Allocation:</strong> Approved raw material lots from Warehouse WH-A will be automatically allocated to the weighing steps.
-              </div>
-            </div>
-            <div className="modal-footer">
-              <Button variant="secondary" onClick={() => setLaunchModal(false)}>Cancel</Button>
-              <Button variant="success" icon="scale" onClick={handleConfirmLaunch}>
-                Confirm & Generate eBMR
-              </Button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* MODAL: Printable Master Sheet */}
-      {printModal && (
-        <MasterFormulaPrintModal 
-          form={form} 
-          scaledSize={scaledBatchSize} 
-          onClose={() => setPrintModal(false)}
-        />
-      )}
-
-      {/* MODAL: New Revision */}
-      {newRevisionModal && (
-        <div className="modal-overlay" onClick={() => setNewRevisionModal(false)}>
-          <div className="modal" style={{ maxWidth: '480px' }} onClick={e => e.stopPropagation()}>
-            <div className="modal-header">
-              <h2>Create New Formulation Revision</h2>
-              <button className="icon-button" onClick={() => setNewRevisionModal(false)}><Icon name="close" size={16}/></button>
-            </div>
-            <div className="modal-body">
-              <div className="form-field">
-                <label>Source Formula</label>
-                <input value={`${form.code} (${form.productName})`} readOnly style={{ background: '#f8fafc' }}/>
-              </div>
-              <div className="form-field">
-                <label>New Revision Version</label>
-                <input defaultValue="v2.5" placeholder="e.g. v2.5"/>
-              </div>
-              <div className="form-field">
-                <label>Reason for Revision (Change Control)</label>
-                <textarea placeholder="e.g. Upgrade active Retinol concentration or replace fragrance supplier for hypoallergenic certification."/>
-              </div>
-            </div>
-            <div className="modal-footer">
-              <Button variant="secondary" onClick={() => setNewRevisionModal(false)}>Cancel</Button>
-              <Button variant="primary" onClick={() => {
-                setNewRevisionModal(false);
-                notify('New revision draft initiated in R&D sandbox.');
-              }}>
-                Create Revision Draft
-              </Button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* MODAL: Create Brand New Formulation (Full BOM & Recipe Builder) */}
-      {newFormulaModal && (
-        <div className="modal-overlay" onClick={() => setNewFormulaModal(false)}>
-          <div className="modal" style={{ maxWidth: '960px', maxHeight: '94vh' }} onClick={e => e.stopPropagation()}>
-            <div className="modal-header">
-              <div>
-                <h2 style={{ fontSize: '15px' }}>Create New Cosmetic Product Formulation (BOM & Master Recipe)</h2>
-                <p style={{ fontSize: '11px', color: '#64748b', marginTop: '2px' }}>
-                  Define raw material percentages, phases, unit costs, and quality specs to save in MySQL
-                </p>
-              </div>
-              <button className="icon-button" onClick={() => setNewFormulaModal(false)}><Icon name="close" size={16}/></button>
-            </div>
-
-            <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-              {/* Template Quick Loader Bar */}
-              <div style={{ background: '#f1f5f9', border: '1px solid #cbd5e1', borderRadius: '8px', padding: '10px 14px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
-                <span style={{ fontSize: '11px', fontWeight: 700, color: '#334155' }}>
-                  ⚡ Quick-Load Recipe Templates (نماذج جاهزة سريعة):
-                </span>
-                <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-                  <button type="button" onClick={() => loadTemplate('cream')} style={{ padding: '4px 10px', fontSize: '11px', fontWeight: 600, border: '1px solid #cbd5e1', borderRadius: '4px', background: 'white', cursor: 'pointer' }}>
-                    🌿 Face Cream (100%)
-                  </button>
-                  <button type="button" onClick={() => loadTemplate('serum')} style={{ padding: '4px 10px', fontSize: '11px', fontWeight: 600, border: '1px solid #cbd5e1', borderRadius: '4px', background: 'white', cursor: 'pointer' }}>
-                    ✨ Vitamin C Serum (100%)
-                  </button>
-                  <button type="button" onClick={() => loadTemplate('micellar')} style={{ padding: '4px 10px', fontSize: '11px', fontWeight: 600, border: '1px solid #cbd5e1', borderRadius: '4px', background: 'white', cursor: 'pointer' }}>
-                    💧 Micellar Cleanser (100%)
-                  </button>
-                  <button type="button" onClick={() => loadTemplate('empty')} style={{ padding: '4px 8px', fontSize: '11px', color: '#64748b', border: '1px dashed #cbd5e1', borderRadius: '4px', background: 'transparent', cursor: 'pointer' }}>
-                    Clear
-                  </button>
-                </div>
-              </div>
-
-              {/* General Product Info Grid */}
-              <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr 1fr 1fr', gap: '12px' }}>
-                <div className="form-field" style={{ margin: 0 }}>
-                  <label>Product Name (اسم المنتج) *</label>
-                  <input value={nfName} onChange={e => setNfName(e.target.value)} placeholder="e.g. 24K Gold Collagen Cream 50ml"/>
-                </div>
-                <div className="form-field" style={{ margin: 0 }}>
-                  <label>Formula Code *</label>
-                  <input value={nfCode} onChange={e => setNfCode(e.target.value)} placeholder="e.g. FRM-SK-0099"/>
-                </div>
-                <div className="form-field" style={{ margin: 0 }}>
-                  <label>Category</label>
-                  <select value={nfCategory} onChange={e => setNfCategory(e.target.value)}>
-                    <option value="Skincare">Skincare</option>
-                    <option value="Haircare">Haircare</option>
-                    <option value="Bodycare">Bodycare</option>
-                    <option value="Cleansers">Cleansers</option>
-                    <option value="Color Cosmetics">Color Cosmetics</option>
-                  </select>
-                </div>
-                <div className="form-field" style={{ margin: 0 }}>
-                  <label>Std Batch Size (kg) *</label>
-                  <input type="number" value={nfBatchSize} onChange={e => setNfBatchSize(parseFloat(e.target.value) || 1000)}/>
-                </div>
-              </div>
-
-              {/* Quality Specs & Author */}
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr 1fr', gap: '12px' }}>
-                <div className="form-field" style={{ margin: 0 }}>
-                  <label>Author / Chemist</label>
-                  <input value={nfAuthor} onChange={e => setNfAuthor(e.target.value)}/>
-                </div>
-                <div className="form-field" style={{ margin: 0 }}>
-                  <label>pH Specification</label>
-                  <input value={nfPh} onChange={e => setNfPh(e.target.value)} placeholder="5.50 - 6.50"/>
-                </div>
-                <div className="form-field" style={{ margin: 0 }}>
-                  <label>Viscosity Specification</label>
-                  <input value={nfViscosity} onChange={e => setNfViscosity(e.target.value)} placeholder="18,000 - 24,000 cP"/>
-                </div>
-                <div className="form-field" style={{ margin: 0 }}>
-                  <label>Density Specification</label>
-                  <input value={nfDensity} onChange={e => setNfDensity(e.target.value)} placeholder="0.98 - 1.02 g/ml"/>
-                </div>
-              </div>
-
-              {/* Recipe Lines Table (Ingredients Editor) */}
-              <div>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
-                  <strong style={{ fontSize: '12px', color: '#1e293b' }}>
-                    Ingredients Composition (% w/w & Costs) — {nfLines.length} Items:
-                  </strong>
-                  <Button variant="secondary" icon="plus" onClick={handleAddNfLine} style={{ height: '32px', fontSize: '11px' }}>
-                    + Add Ingredient Line (إضافة مادة خام)
-                  </Button>
-                </div>
-
-                <div style={{ border: '1px solid #e2e8f0', borderRadius: '8px', overflow: 'hidden' }}>
-                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '11px' }}>
-                    <thead style={{ background: '#f8fafc', borderBottom: '1px solid #e2e8f0' }}>
-                      <tr>
-                        <th style={{ padding: '8px 10px', textAlign: 'left', width: '70px' }}>Phase</th>
-                        <th style={{ padding: '8px 10px', textAlign: 'left' }}>Raw Material Name</th>
-                        <th style={{ padding: '8px 10px', textAlign: 'left', width: '110px' }}>Function</th>
-                        <th style={{ padding: '8px 10px', textAlign: 'right', width: '90px' }}>% w/w</th>
-                        <th style={{ padding: '8px 10px', textAlign: 'right', width: '90px' }}>Scale Qty</th>
-                        <th style={{ padding: '8px 10px', textAlign: 'right', width: '90px' }}>Cost (€/kg)</th>
-                        <th style={{ padding: '8px 10px', textAlign: 'right', width: '90px' }}>Line Cost</th>
-                        <th style={{ padding: '8px 10px', textAlign: 'center', width: '40px' }}></th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {nfLines.map((line, idx) => {
-                        const scaleKg = ((parseFloat(line.percentage) || 0) / 100.0) * nfBatchSize;
-                        const lineCost = scaleKg * (parseFloat(line.cost_per_unit) || 0);
-                        return (
-                          <tr key={idx} style={{ borderBottom: '1px solid #f1f5f9' }}>
-                            <td style={{ padding: '6px 8px' }}>
-                              <select 
-                                value={line.phase} 
-                                onChange={e => handleNfLineChange(idx, 'phase', e.target.value)}
-                                style={{ width: '100%', height: '30px', fontWeight: 'bold', borderRadius: '4px', border: '1px solid #cbd5e1' }}
-                              >
-                                <option value="A">Phase A</option>
-                                <option value="B">Phase B</option>
-                                <option value="C">Phase C</option>
-                              </select>
-                            </td>
-                            <td style={{ padding: '6px 8px' }}>
-                              <input 
-                                value={line.item_name} 
-                                onChange={e => handleNfLineChange(idx, 'item_name', e.target.value)}
-                                placeholder="Ingredient name (e.g. Purified Water)"
-                                style={{ width: '100%', height: '30px', padding: '0 8px', borderRadius: '4px', border: '1px solid #cbd5e1', fontSize: '11px', fontWeight: 600 }}
-                              />
-                            </td>
-                            <td style={{ padding: '6px 8px' }}>
-                              <select 
-                                value={line.function} 
-                                onChange={e => handleNfLineChange(idx, 'function', e.target.value)}
-                                style={{ width: '100%', height: '30px', borderRadius: '4px', border: '1px solid #cbd5e1', fontSize: '10px' }}
-                              >
-                                <option value="Solvent">Solvent</option>
-                                <option value="Humectant">Humectant</option>
-                                <option value="Active">Active</option>
-                                <option value="Emulsifier">Emulsifier</option>
-                                <option value="Emollient">Emollient</option>
-                                <option value="Thickener">Thickener</option>
-                                <option value="Preservative">Preservative</option>
-                                <option value="Fragrance">Fragrance</option>
-                                <option value="pH Buffer">pH Buffer</option>
-                              </select>
-                            </td>
-                            <td style={{ padding: '6px 8px', textAlign: 'right' }}>
-                              <input 
-                                type="number" 
-                                step="0.01" 
-                                value={line.percentage} 
-                                onChange={e => handleNfLineChange(idx, 'percentage', parseFloat(e.target.value) || 0)}
-                                style={{ width: '75px', height: '30px', textAlign: 'right', fontWeight: 'bold', padding: '0 6px', borderRadius: '4px', border: '1px solid #cbd5e1' }}
-                              /> %
-                            </td>
-                            <td style={{ padding: '6px 8px', textAlign: 'right', fontWeight: 600, color: '#334155' }}>
-                              {scaleKg.toFixed(2)} kg
-                            </td>
-                            <td style={{ padding: '6px 8px', textAlign: 'right' }}>
-                              € <input 
-                                type="number" 
-                                step="0.01" 
-                                value={line.cost_per_unit} 
-                                onChange={e => handleNfLineChange(idx, 'cost_per_unit', parseFloat(e.target.value) || 0)}
-                                style={{ width: '65px', height: '30px', textAlign: 'right', padding: '0 6px', borderRadius: '4px', border: '1px solid #cbd5e1' }}
-                              />
-                            </td>
-                            <td style={{ padding: '6px 8px', textAlign: 'right', fontWeight: 'bold', color: '#0f172a' }}>
-                              €{lineCost.toFixed(2)}
-                            </td>
-                            <td style={{ padding: '6px 8px', textAlign: 'center' }}>
-                              <button 
-                                type="button" 
-                                onClick={() => handleRemoveNfLine(idx)}
-                                style={{ border: 0, background: 'transparent', color: '#ef4444', cursor: 'pointer', fontSize: '13px' }}
-                                title="Delete line"
-                              >
-                                ✕
-                              </button>
-                            </td>
+                  {/* Phases & Ingredients Table */}
+                  <div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, flexWrap: 'wrap', gap: 8 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <strong style={{ fontSize: 14 }}>{L('المراحل والمكونات', 'Phases & Ingredients')} ({materials.length})</strong>
+                        <span className="badge">{L('إجمالي النسب:', 'Total %:')} {formula.totalPercentage ?? materials.reduce((s, m) => s + Number(m.percentage || 0), 0)}%</span>
+                      </div>
+                      <button className="btn-ghost" style={{ padding: '4px 10px', fontSize: 12 }} onClick={() => {
+                        const fLines = (formula.lines || []).map(l => ({
+                          phase: l.phase || 'Phase 1',
+                          item_id: String(l.item_id || ''),
+                          percentage: Number(l.percentage || 0),
+                          weight_kg: Number(l.scale_qty || Math.round(((Number(l.percentage || 0) / 100) * Number(formula.targetBatchSize || 100)) * 1000) / 1000),
+                          target_temp: l.target_temp || '',
+                          notes: l.notes || '',
+                        }));
+                        const fSpecs = (formula.qcSpecs && formula.qcSpecs.length > 0)
+                          ? formula.qcSpecs
+                          : [{ parameter_name: '', min_spec: '', max_spec: '' }];
+                        setEditingCode(formula.code);
+                        setEntryMode('pct');
+                        setNewFormula({
+                          product_name: formula.productName || formula.product_name || '',
+                          category: formula.category || 'Skincare',
+                          target_batch_size: Number(formula.targetBatchSize || 100),
+                          standard_units: formula.standardUnits ? Number(formula.standardUnits) : '',
+                          qc_specs: fSpecs,
+                          lines: fLines.length > 0 ? fLines : [{ phase: 'Phase 1', item_id: '', percentage: 50, weight_kg: 50, target_temp: '', notes: '' }],
+                        });
+                        setShowDetailModal(false);
+                        setShowNewFormulaModal(true);
+                      }}>
+                        ✎ {L('تعديل التركيبة', 'Edit Formula')}
+                      </button>
+                      <button className="btn-ghost" style={{ padding: '4px 10px', fontSize: 12 }} onClick={() => setShowAddLineModal(true)}>
+                        + {L('إضافة خطوة / مكون', 'Add Step / Ingredient')}
+                      </button>
+                    </div>
+                    <div className="table-wrap modal-table-desktop">
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>#</th>
+                            <th>{L('المرحلة', 'Phase')}</th>
+                            <th>{L('المادة الخام', 'Ingredient')}</th>
+                            <th>%</th>
+                            <th>{L('المطلوب', 'Required')}</th>
+                            <th>{L('المتاح', 'Available')}</th>
+                            <th>{L('الحرارة وطريقة العمل', 'Temp & Method')}</th>
+                            <th>{L('الحالة', 'Status')}</th>
                           </tr>
+                        </thead>
+                        <tbody>
+                          {materials.map((m, idx) => {
+                            const lineMeta = (formula.lines || []).find(l => l.item_code === m.item_code) || {};
+                            return (
+                            <tr key={`${m.item_code}-${idx}`} style={{ background: m.is_available ? 'transparent' : 'var(--rose-light)' }}>
+                              <td><strong>{m.step}</strong></td>
+                              <td>{m.phase}</td>
+                              <td>
+                                <strong>{m.item_name}</strong>
+                                {m.best_lot && <div><button className="btn-ghost" style={{ padding: '1px 6px', fontSize: 10, height: 20, marginTop: 2 }} onClick={() => { setShowDetailModal(false); onOpenLot && onOpenLot(m.best_lot); }}>{m.best_lot}</button></div>}
+                              </td>
+                              <td>{m.percentage}%</td>
+                              <td>
+                                <strong>{m.required_qty} {m.unit}</strong>
+                                {m.base_qty && Number(m.base_qty) !== Number(m.required_qty) && (
+                                  <div style={{ fontSize: 10.5, color: 'var(--stone-500)' }}>{L('القياسي:', 'Std:')} {m.base_qty} {m.unit}</div>
+                                )}
+                              </td>
+                              <td>{m.net_available} {m.unit}</td>
+                              <td style={{ fontSize: 12, color: 'var(--stone-600)' }}>
+                                {lineMeta.target_temp && <span className="badge" style={{ marginInlineEnd: 6 }}>{lineMeta.target_temp}</span>}
+                                {lineMeta.notes || '-'}
+                              </td>
+                              <td>
+                                {m.is_available
+                                  ? <Status type="approved">{L('متوفر ✓', 'OK ✓')}</Status>
+                                  : <Status type="danger">{L(`ناقص ${m.shortage_qty} ${m.unit}`, `Short ${m.shortage_qty}`)}</Status>}
+                              </td>
+                            </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+
+                    <div className="modal-cards-mobile">
+                      {materials.map((m, idx) => {
+                        const lineMeta = (formula.lines || []).find(l => l.item_code === m.item_code) || {};
+                        return (
+                          <div key={`fm-${m.item_code}-${idx}`} className={`m-data-card ${m.is_available ? '' : 'danger'}`}>
+                            <div className="m-data-head">
+                              <div>
+                                <div className="m-data-title">#{m.step} · {m.item_name}</div>
+                                <div className="m-data-sub">{m.phase} {lineMeta.target_temp ? `· ${lineMeta.target_temp}` : ''}</div>
+                              </div>
+                              {m.is_available
+                                ? <Status type="approved">{L('متوفر ✓', 'OK ✓')}</Status>
+                                : <Status type="danger">{L(`ناقص ${m.shortage_qty} ${m.unit}`, `Short ${m.shortage_qty}`)}</Status>}
+                            </div>
+                            <div className="m-data-grid">
+                              <div className="m-data-cell">
+                                <span>%</span>
+                                <strong>{m.percentage}%</strong>
+                              </div>
+                              <div className="m-data-cell">
+                                <span>{L('المطلوب', 'Required')}</span>
+                                <strong>{m.required_qty} {m.unit}</strong>
+                              </div>
+                              <div className="m-data-cell">
+                                <span>{L('المتاح', 'Available')}</span>
+                                <strong>{m.net_available} {m.unit}</strong>
+                              </div>
+                            </div>
+                            {(lineMeta.notes || m.best_lot) && (
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6, fontSize: 11.5, color: 'var(--stone-600)' }}>
+                                <span>{lineMeta.notes || ''}</span>
+                                {m.best_lot && <button className="btn-ghost" style={{ padding: '2px 8px', fontSize: 10.5, height: 24 }} onClick={() => { setShowDetailModal(false); onOpenLot && onOpenLot(m.best_lot); }}>{m.best_lot}</button>}
+                              </div>
+                            )}
+                          </div>
                         );
                       })}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-
-              {/* Formula Integrity & Live Costing Bar */}
-              <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 1fr 1fr 1fr', gap: '10px', background: '#f8fafc', padding: '12px 16px', borderRadius: '8px', border: '1px solid #e2e8f0', alignItems: 'center' }}>
-                <div>
-                  <span style={{ fontSize: '10px', fontWeight: 700, color: '#64748b', display: 'block' }}>FORMULA BALANCE CHECK</span>
-                  <strong style={{ fontSize: '16px', color: Math.abs(nfTotalPercentage - 100) < 0.05 ? '#059669' : '#dc2626' }}>
-                    {nfTotalPercentage.toFixed(3)}%
-                  </strong>
-                  <div style={{ fontSize: '9px', fontWeight: 600, color: Math.abs(nfTotalPercentage - 100) < 0.05 ? '#059669' : '#dc2626' }}>
-                    {Math.abs(nfTotalPercentage - 100) < 0.05 ? '✓ Balanced 100.000%' : `Difference: ${(100 - nfTotalPercentage).toFixed(3)}%`}
+                    </div>
                   </div>
-                </div>
-                <div>
-                  <span style={{ fontSize: '10px', fontWeight: 700, color: '#64748b', display: 'block' }}>EST. RAW MATERIAL COST</span>
-                  <strong style={{ fontSize: '16px', color: '#0284c7' }}>
-                    €{nfTotalBatchCost.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                  </strong>
-                  <div style={{ fontSize: '9px', color: '#64748b' }}>For {nfBatchSize} kg batch</div>
-                </div>
-                <div>
-                  <span style={{ fontSize: '10px', fontWeight: 700, color: '#64748b', display: 'block' }}>COST / KG</span>
-                  <strong style={{ fontSize: '16px', color: '#334155' }}>€{nfCostPerKg}</strong>
-                  <div style={{ fontSize: '9px', color: '#64748b' }}>Raw materials only</div>
-                </div>
-                <div>
-                  <span style={{ fontSize: '10px', fontWeight: 700, color: '#64748b', display: 'block' }}>EST. UNIT COST</span>
-                  <strong style={{ fontSize: '16px', color: '#10b981' }}>€{nfCostPerUnit}</strong>
-                  <div style={{ fontSize: '9px', color: '#64748b' }}>Includes €0.65 Primary Jar</div>
-                </div>
-              </div>
-            </div>
 
-            <div className="modal-footer">
-              <Button variant="secondary" onClick={() => setNewFormulaModal(false)}>Cancel</Button>
-              <Button variant="primary" icon="check" onClick={handleSaveNewFormula} style={{ padding: '0 20px', height: '40px' }}>
-                Save & Approve Formulation (حفظ واعتماد التركيبة)
-              </Button>
+                  {/* Manufacturing Method Summary & Custom QC Specs */}
+                  <div style={{ padding: '12px 14px', background: 'var(--stone-50, #f8fafc)', borderRadius: 10, border: '1px solid var(--border)', fontSize: 12 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
+                      <strong>{L('خطوات التحضير ومعايير الجودة:', 'Preparation Steps & QC Specs:')}</strong>
+                      {(formula.qcSpecs || []).length > 0 && (
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                          {formula.qcSpecs.map((sp, i) => (
+                            <span key={i} className="badge">{sp.parameter_name}: {sp.min_spec}{sp.max_spec ? ` - ${sp.max_spec}` : ''}</span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                    <ol style={{ margin: 0, paddingInlineStart: 18, display: 'flex', flexDirection: 'column', gap: 4, lineHeight: 1.6 }}>
+                      {(formula.instructions || []).length === 0 ? (
+                        <li style={{ color: 'var(--slate-400)' }}>{L('لا توجد خطوات مسجلة', 'No steps recorded')}</li>
+                      ) : (formula.instructions || []).map((step, i) => (
+                        <li key={i}>
+                          {typeof step === 'object' && step !== null
+                            ? `${step.phase ? `[${step.phase}] ` : ''}${step.temp ? `(${step.temp}) ` : ''}${step.text || JSON.stringify(step)}`
+                            : step}
+                        </li>
+                      ))}
+                    </ol>
+                  </div>
+                </>
+              )}
             </div>
           </div>
         </div>
       )}
 
-      {/* MODAL: Add Single Ingredient to Active Formulation */}
-      {addIngModal && (
-        <div className="modal-overlay" onClick={() => setAddIngModal(false)}>
-          <div className="modal" style={{ maxWidth: '500px' }} onClick={e => e.stopPropagation()}>
-            <div className="modal-header">
-              <div>
-                <h2>Add Raw Material Ingredient</h2>
-                <p style={{ fontSize: '10px', color: '#64748b' }}>Target Formula: {form.code} ({form.productName})</p>
-              </div>
-              <button className="icon-button" onClick={() => setAddIngModal(false)}><Icon name="close" size={16}/></button>
+      {/* Shortage Details Modal */}
+      {showShortageModal && (
+        <div className="modal-backdrop" onClick={() => setShowShortageModal(false)}>
+          <div className="modal" onClick={e => e.stopPropagation()} style={{ maxWidth: 560 }}>
+            <div className="modal-head">
+              <h3>⚠ {L('لماذا لا يمكن تصنيع هذا المنتج؟', 'Cannot Manufacture Product')}</h3>
+              <button type="button" onClick={() => setShowShortageModal(false)}>✕</button>
             </div>
-            <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-              <div className="form-field">
-                <label>Select Existing Raw Material from Inventory</label>
-                <select 
-                  onChange={e => {
-                    const itm = availableItems.find(x => x.id === parseInt(e.target.value));
-                    if (itm) {
-                      setSingleItemName(itm.name);
-                      setSingleItemCode(itm.code);
-                      setSingleCost(itm.cost_per_unit || '5.0');
-                      setSingleFunction(itm.function || 'Active');
-                    }
-                  }}
-                >
-                  <option value="">-- Choose from Master Items or enter custom below --</option>
-                  {availableItems.map(itm => (
-                    <option key={itm.id} value={itm.id}>
-                      {itm.code} · {itm.name} (€{itm.cost_per_unit}/kg)
-                    </option>
-                  ))}
+            <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <p style={{ fontSize: 13, color: 'var(--stone-600)', margin: 0 }}>
+                {L(`المنتج "${formula.productName || formula.product_name}" بوزن ${targetSize} كجم غير قابل للتصنيع حالياً بسبب نقص الخامات التالية (منعاً للهدر):`, `Cannot start "${formula.productName || formula.product_name}" (${targetSize} kg) due to shortages:`)}
+              </p>
+              <div className="table-wrap modal-table-desktop">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>{L('الخامة الناقصة', 'Missing Material')}</th>
+                      <th>{L('المطلوب', 'Required')}</th>
+                      <th>{L('المتاح', 'Available')}</th>
+                      <th>{L('العجز', 'Shortage')}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {shortages.map(s => (
+                      <tr key={s.item_code}>
+                        <td>
+                          <strong>#{s.step} {s.item_name}</strong>
+                          {s.quarantine_qty > 0 && <div style={{ fontSize: 11, color: 'var(--amber-dark)' }}>{L(`يوجد ${s.quarantine_qty} ${s.unit} في الحجر الصحي تحتاج اعتماد`, `${s.quarantine_qty} ${s.unit} in Quarantine`)}</div>}
+                        </td>
+                        <td>{s.required_qty} {s.unit}</td>
+                        <td>{s.net_available} {s.unit}</td>
+                        <td><strong style={{ color: 'var(--rose-dark)' }}>{s.shortage_qty} {s.unit}</strong></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <div className="modal-cards-mobile">
+                {shortages.map(s => (
+                  <div key={`sm-${s.item_code}`} className="m-data-card danger">
+                    <div className="m-data-head">
+                      <div>
+                        <div className="m-data-title">#{s.step} {s.item_name}</div>
+                        {s.quarantine_qty > 0 && <div className="m-data-sub" style={{ color: 'var(--amber-dark)' }}>{L(`يوجد ${s.quarantine_qty} ${s.unit} بالحجر الصحي`, `${s.quarantine_qty} ${s.unit} in Quarantine`)}</div>}
+                      </div>
+                    </div>
+                    <div className="m-data-grid">
+                      <div className="m-data-cell">
+                        <span>{L('المطلوب', 'Required')}</span>
+                        <strong>{s.required_qty} {s.unit}</strong>
+                      </div>
+                      <div className="m-data-cell">
+                        <span>{L('المتاح', 'Available')}</span>
+                        <strong>{s.net_available} {s.unit}</strong>
+                      </div>
+                      <div className="m-data-cell">
+                        <span>{L('العجز', 'Shortage')}</span>
+                        <strong style={{ color: 'var(--rose-dark)' }}>{s.shortage_qty} {s.unit}</strong>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+              <div className="m-data-actions" style={{ marginTop: 6 }}>
+                <button className="btn-ghost" onClick={() => { setShowShortageModal(false); setShowDetailModal(false); navigate('inventory'); }}>{L('اعتماد من المخزون', 'Approve in Inventory')}</button>
+                <button className="btn-primary" onClick={() => { setShowShortageModal(false); setShowDetailModal(false); navigate('procurement'); }}>{L('طلب شراء النواقص', 'Order in Procurement')}</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Add Ingredient / Phase Modal */}
+      {showAddLineModal && (
+        <div className="modal-backdrop" onClick={() => setShowAddLineModal(false)}>
+          <div className="modal" onClick={e => e.stopPropagation()} style={{ maxWidth: 480 }}>
+            <div className="modal-head">
+              <h3>{L('إضافة مكون للتركيبة', 'Add Ingredient to Formula')} — {formula.code}</h3>
+              <button type="button" onClick={() => setShowAddLineModal(false)}>✕</button>
+            </div>
+            <form onSubmit={handleAddLine} className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <label>{L('المادة / الصنف', 'Material / Item')}
+                <select required value={lineForm.item_id} onChange={e => setLineForm({ ...lineForm, item_id: e.target.value })}>
+                  <option value="">{L('اختر مادة من المخزون...', 'Select item...')}</option>
+                  {items.map(it => <option key={it.id} value={it.id}>{it.name} ({it.code})</option>)}
                 </select>
+              </label>
+              <div className="form-row-2">
+                <label>{L('المرحلة / الخطوة (Phase)', 'Phase / Stage')}
+                  <input list="phase-suggestions" required placeholder="Phase 1 / A / الخلط..." value={lineForm.phase} onChange={e => setLineForm({ ...lineForm, phase: e.target.value })}/>
+                  <datalist id="phase-suggestions">
+                    <option value="Phase 1"/>
+                    <option value="Phase 2"/>
+                    <option value="Phase 3"/>
+                    <option value="A"/>
+                    <option value="B"/>
+                    <option value="C"/>
+                  </datalist>
+                </label>
+                <label>{L('النسبة (%)', 'Percentage (%)')}
+                  <input type="number" step="0.01" min="0.01" max="100" required value={lineForm.percentage} onChange={e => setLineForm({ ...lineForm, percentage: e.target.value })}/>
+                </label>
               </div>
-              <div className="form-field">
-                <label>Ingredient Name *</label>
-                <input 
-                  value={singleItemName} 
-                  onChange={e => setSingleItemName(e.target.value)} 
-                  placeholder="e.g. Hyaluronic Acid Multi-Molecular"
-                />
+              <div className="form-row-2">
+                <label style={{ fontSize: 11 }}>{L('الوظيفة (اختياري)', 'Function (optional)')}
+                  <input list="func-suggestions" placeholder={L('مثلاً: مادة فعالة / زيت...', 'e.g. Active / Oil...')} value={lineForm.function} onChange={e => setLineForm({ ...lineForm, function: e.target.value })}/>
+                  <datalist id="func-suggestions">
+                    <option value="Base"/>
+                    <option value="Active"/>
+                    <option value="Solvent"/>
+                    <option value="Emollient"/>
+                    <option value="Preservative"/>
+                    <option value="Fragrance"/>
+                  </datalist>
+                </label>
+                <label>{L('الحرارة (اختياري)', 'Temp (optional)')}
+                  <input placeholder={L('بدون تسخين أو 75°C', 'No heat or 75°C')} value={lineForm.target_temp} onChange={e => setLineForm({ ...lineForm, target_temp: e.target.value })}/>
+                </label>
               </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
-                <div className="form-field">
-                  <label>Phase *</label>
-                  <select value={singlePhase} onChange={e => setSinglePhase(e.target.value)}>
-                    <option value="A">Phase A (Aqueous)</option>
-                    <option value="B">Phase B (Lipid / Oil)</option>
-                    <option value="C">Phase C (Actives / Perfume)</option>
-                  </select>
-                </div>
-                <div className="form-field">
-                  <label>Percentage (% w/w) *</label>
-                  <input 
-                    type="number" 
-                    step="0.01" 
-                    value={singlePct} 
-                    onChange={e => setSinglePct(e.target.value)}
-                  />
-                </div>
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
-                <div className="form-field">
-                  <label>Function</label>
-                  <select value={singleFunction} onChange={e => setSingleFunction(e.target.value)}>
-                    <option value="Active">Active</option>
-                    <option value="Humectant">Humectant</option>
-                    <option value="Emulsifier">Emulsifier</option>
-                    <option value="Emollient">Emollient</option>
-                    <option value="Thickener">Thickener</option>
-                    <option value="Preservative">Preservative</option>
-                    <option value="Fragrance">Fragrance</option>
-                    <option value="Solvent">Solvent</option>
-                  </select>
-                </div>
-                <div className="form-field">
-                  <label>Cost (€ / kg)</label>
-                  <input 
-                    type="number" 
-                    step="0.01" 
-                    value={singleCost} 
-                    onChange={e => setSingleCost(e.target.value)}
-                  />
-                </div>
-              </div>
+              <label>{L('طريقة العمل / ملاحظات الخطوة', 'Step Method / Instructions')}
+                <input placeholder={L('مثلاً: تقليب فقط بدون تسخين...', 'e.g. Stir without heating...')} value={lineForm.notes} onChange={e => setLineForm({ ...lineForm, notes: e.target.value })}/>
+              </label>
+              <button type="submit" className="btn-primary">{L('إضافة للتركيبة', 'Add to Formula')}</button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* New Formula Modal (Unified Product + Phases + Ingredients + Method Builder) */}
+      {showNewFormulaModal && (
+        <div className="modal-backdrop" onClick={() => setShowNewFormulaModal(false)}>
+          <div className="modal" onClick={e => e.stopPropagation()} style={{ maxWidth: 680, width: '94vw', overflow: 'hidden' }}>
+            <div className="modal-head">
+              <h3>{editingCode ? L(`تعديل التركيبة (${editingCode})`, `Edit Formula (${editingCode})`) : L('إنشاء تركيبة منتج وخطوات تصنيعه', 'New Product Formula & Steps')}</h3>
+              <button type="button" onClick={() => { setShowNewFormulaModal(false); setEditingCode(null); }}>✕</button>
             </div>
-            <div className="modal-footer">
-              <Button variant="secondary" onClick={() => setAddIngModal(false)}>Cancel</Button>
-              <Button variant="primary" icon="check" onClick={handleSaveSingleIngredient}>
-                Add to Formula
-              </Button>
-            </div>
+            <form onSubmit={handleCreateFormula} className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 14, maxHeight: '78vh', overflowY: 'auto', overflowX: 'hidden', boxSizing: 'border-box' }}>
+              <div className="form-row-3">
+                <label style={{ minWidth: 0 }}>{L('اسم المنتج', 'Product Name')}
+                  <input required style={{ width: '100%', boxSizing: 'border-box' }} placeholder={L('مثلاً: كريم ترطيب أو زيت شعر...', 'e.g. Moisturizing Cream...')} value={newFormula.product_name} onChange={e => setNewFormula({ ...newFormula, product_name: e.target.value })}/>
+                </label>
+                <label style={{ minWidth: 0 }}>{L('وزن الخلطة القياسي (كجم)', 'Standard Weight (kg)')}
+                  <input type="number" min="0.1" step="0.1" required style={{ width: '100%', boxSizing: 'border-box' }} value={newFormula.target_batch_size} onChange={e => {
+                    const newSz = Number(e.target.value || 0);
+                    const syncedLines = (newFormula.lines || []).map(l => ({
+                      ...l,
+                      weight_kg: Math.round(((Number(l.percentage || 0) / 100) * newSz) * 1000) / 1000,
+                    }));
+                    setNewFormula({ ...newFormula, target_batch_size: e.target.value, lines: syncedLines });
+                  }}/>
+                </label>
+                <label style={{ minWidth: 0 }}>{L('الإنتاج القياسي (قطعة/علبة)', 'Std Yield (pcs)')}
+                  <input type="number" min="1" style={{ width: '100%', boxSizing: 'border-box' }} placeholder={L('مثلاً 100', 'e.g. 100')} value={newFormula.standard_units} onChange={e => setNewFormula({ ...newFormula, standard_units: e.target.value })}/>
+                </label>
+              </div>
+              {Number(newFormula.standard_units) > 0 && Number(newFormula.target_batch_size) > 0 && (
+                <div style={{ fontSize: 11.5, color: 'var(--gold-dark)', background: 'var(--gold-light)', border: '1px solid var(--gold-border)', padding: '6px 10px', borderRadius: 8 }}>
+                  {L(
+                    `المعيار: ${newFormula.target_batch_size} كجم تُنتج ${newFormula.standard_units} قطعة (متوسط ${Math.round((Number(newFormula.target_batch_size) * 1000 / Number(newFormula.standard_units)) * 10) / 10} جم للقطعة) — عند مضاعفة الطلب تتضاعف أوزان الخامات تلقائياً.`,
+                    `Standard: ${newFormula.target_batch_size} kg yields ${newFormula.standard_units} pcs (~${Math.round((Number(newFormula.target_batch_size) * 1000 / Number(newFormula.standard_units)) * 10) / 10} g/pc) — scaling automatically recalculates all ingredients.`
+                  )}
+                </div>
+              )}
+
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                <strong style={{ fontSize: 13 }}>{L('معايير فحص الجودة للمنتج (اختياري — حسب منتجك)', 'Custom QC Specs (optional)')}</strong>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  style={{ padding: '4px 10px', fontSize: 12 }}
+                  onClick={() => setNewFormula(f => ({
+                    ...f,
+                    qc_specs: [...(f.qc_specs || []), { parameter_name: '', min_spec: '', max_spec: '' }],
+                  }))}
+                >
+                  + {L('إضافة معيار فحص', 'Add QC Spec')}
+                </button>
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {(newFormula.qc_specs || []).map((sp, sIdx) => (
+                  <div key={sIdx} className="form-row-spec">
+                    <input
+                      style={{ width: '100%', boxSizing: 'border-box', fontSize: 12 }}
+                      placeholder={L('اسم الاختبار (مثلاً: نسبة الماء، البروتين، pH...)', 'Test name (e.g. Water %, Protein %, pH...)')}
+                      value={sp.parameter_name}
+                      onChange={e => {
+                        const next = [...newFormula.qc_specs];
+                        next[sIdx] = { ...sp, parameter_name: e.target.value };
+                        setNewFormula({ ...newFormula, qc_specs: next });
+                      }}
+                    />
+                    <input
+                      style={{ width: '100%', boxSizing: 'border-box', fontSize: 12 }}
+                      placeholder={L('من / القيمة (مثلاً 10%)', 'Min / Value (e.g. 10%)')}
+                      value={sp.min_spec}
+                      onChange={e => {
+                        const next = [...newFormula.qc_specs];
+                        next[sIdx] = { ...sp, min_spec: e.target.value };
+                        setNewFormula({ ...newFormula, qc_specs: next });
+                      }}
+                    />
+                    <input
+                      style={{ width: '100%', boxSizing: 'border-box', fontSize: 12 }}
+                      placeholder={L('إلى (اختياري، مثلاً 15%)', 'Max (optional)')}
+                      value={sp.max_spec}
+                      onChange={e => {
+                        const next = [...newFormula.qc_specs];
+                        next[sIdx] = { ...sp, max_spec: e.target.value };
+                        setNewFormula({ ...newFormula, qc_specs: next });
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      style={{ padding: '4px 8px', color: '#be123c' }}
+                      onClick={() => {
+                        const next = (newFormula.qc_specs || []).filter((_, i) => i !== sIdx);
+                        setNewFormula({ ...newFormula, qc_specs: next });
+                      }}
+                    >✕</button>
+                  </div>
+                ))}
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginTop: 4 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <strong style={{ fontSize: 13 }}>{L('مراحل وخطوات التركيبة (Phases & Materials)', 'Formula Steps & Materials')}</strong>
+                  <div style={{ display: 'inline-flex', border: '1px solid var(--border)', borderRadius: 8, overflow: 'hidden', background: 'var(--white)' }}>
+                    <button
+                      type="button"
+                      className={`btn-ghost ${entryMode === 'pct' ? 'active' : ''}`}
+                      style={{ border: 0, borderRadius: 0, height: 26, fontSize: 11, padding: '0 9px' }}
+                      onClick={() => setEntryMode('pct')}
+                    >
+                      {L('إدخال بالنسبة %', 'By %')}
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn-ghost ${entryMode === 'kg' ? 'active' : ''}`}
+                      style={{ border: 0, borderRadius: 0, height: 26, fontSize: 11, padding: '0 9px' }}
+                      onClick={() => {
+                        const sz = Number(newFormula.target_batch_size || 100);
+                        setNewFormula(f => ({
+                          ...f,
+                          lines: (f.lines || []).map(l => ({ ...l, weight_kg: Math.round(((Number(l.percentage || 0) / 100) * sz) * 1000) / 1000 })),
+                        }));
+                        setEntryMode('kg');
+                      }}
+                    >
+                      {L('إدخال بالأوزان (كجم)', 'By Weight (kg)')}
+                    </button>
+                  </div>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  {(() => {
+                    const totalPct = Math.round((newFormula.lines || []).reduce((s, l) => s + Number(l.percentage || 0), 0) * 1000) / 1000;
+                    const is100 = Math.abs(totalPct - 100) <= 0.05;
+                    return (
+                      <>
+                        <span className="badge" style={!is100 ? { background: 'var(--rose-light)', color: 'var(--rose-dark)', borderColor: '#f5c6cf' } : {}}>
+                          {L('إجمالي النسب:', 'Total %:')} {totalPct}% {is100 ? '✓' : L('(يجب أن يساوي 100%)', '(must be 100%)')}
+                        </span>
+                        {!is100 && (newFormula.lines || []).length > 0 && (
+                          <button
+                            type="button"
+                            className="btn-ghost"
+                            style={{ padding: '4px 10px', fontSize: 11, height: 28 }}
+                            onClick={() => {
+                              const lines = [...newFormula.lines];
+                              const others = lines.slice(1).reduce((s, l) => s + Number(l.percentage || 0), 0);
+                              const rem = Math.max(0.01, Math.round((100 - others) * 1000) / 1000);
+                              lines[0] = { ...lines[0], percentage: rem };
+                              setNewFormula({ ...newFormula, lines });
+                            }}
+                          >
+                            ⚖ {L('موازنة 100%', 'Balance 100%')}
+                          </button>
+                        )}
+                      </>
+                    );
+                  })()}
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    style={{ padding: '4px 10px', fontSize: 12 }}
+                    onClick={() => setNewFormula(f => ({
+                      ...f,
+                      lines: [...(f.lines || []), { phase: `Phase ${(f.lines || []).length + 1}`, item_id: '', percentage: 10, target_temp: '', notes: '' }],
+                    }))}
+                  >
+                    + {L('إضافة خطوة / خامة', 'Add Step')}
+                  </button>
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                {(newFormula.lines || []).map((ln, idx) => (
+                  <div key={idx} style={{ padding: 12, border: '1px solid var(--border)', borderRadius: 10, background: 'var(--stone-50, #f8fafc)', display: 'flex', flexDirection: 'column', gap: 8, boxSizing: 'border-box' }}>
+                    <div className="form-row-phase">
+                      <label style={{ fontSize: 11, minWidth: 0 }}>{L('المرحلة (Phase)', 'Phase')}
+                        <input required style={{ width: '100%', boxSizing: 'border-box' }} value={ln.phase} onChange={e => {
+                          const next = [...newFormula.lines];
+                          next[idx] = { ...ln, phase: e.target.value };
+                          setNewFormula({ ...newFormula, lines: next });
+                        }}/>
+                      </label>
+                      <label style={{ fontSize: 11, minWidth: 0 }}>{L('المادة الخام / الصنف', 'Material')}
+                        <select required style={{ width: '100%', boxSizing: 'border-box' }} value={ln.item_id} onChange={e => {
+                          const next = [...newFormula.lines];
+                          next[idx] = { ...ln, item_id: e.target.value };
+                          setNewFormula({ ...newFormula, lines: next });
+                        }}>
+                          <option value="">{L('اختر من المخزون...', 'Select item...')}</option>
+                          {items.map(it => <option key={it.id} value={it.id}>{it.name} ({it.unit})</option>)}
+                        </select>
+                      </label>
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        style={{ padding: '6px 10px', color: '#be123c' }}
+                        disabled={newFormula.lines.length <= 1}
+                        onClick={() => {
+                          const next = newFormula.lines.filter((_, i) => i !== idx);
+                          setNewFormula({ ...newFormula, lines: next });
+                        }}
+                      >✕</button>
+                    </div>
+                    <div className="form-row-2" style={{ gap: 8 }}>
+                      {entryMode === 'kg' ? (
+                        <label style={{ fontSize: 11, minWidth: 0 }}>
+                          {L('الوزن لهذه الخلطة (كجم)', 'Weight (kg)')} <span style={{ color: 'var(--indigo)', fontWeight: 700 }}>(= {ln.percentage}%)</span>
+                          <input type="number" step="0.001" min="0.001" required style={{ width: '100%', boxSizing: 'border-box' }} value={ln.weight_kg ?? Math.round(((Number(ln.percentage || 0) / 100) * Number(newFormula.target_batch_size || 0)) * 1000) / 1000} onChange={e => {
+                            const next = [...newFormula.lines];
+                            next[idx] = { ...ln, weight_kg: e.target.value };
+                            const totalW = next.reduce((s, x) => s + Number(x.weight_kg || 0), 0);
+                            if (totalW > 0) {
+                              let runningPct = 0;
+                              next.forEach((x, i) => {
+                                if (i === next.length - 1) {
+                                  x.percentage = Math.max(0.01, Math.round((100 - runningPct) * 1000) / 1000);
+                                } else {
+                                  const p = Math.round((Number(x.weight_kg || 0) / totalW) * 100000) / 1000;
+                                  x.percentage = p;
+                                  runningPct += p;
+                                }
+                              });
+                            }
+                            setNewFormula({
+                              ...newFormula,
+                              target_batch_size: totalW > 0 ? Math.round(totalW * 1000) / 1000 : newFormula.target_batch_size,
+                              lines: next,
+                            });
+                          }}/>
+                        </label>
+                      ) : (
+                        <label style={{ fontSize: 11, minWidth: 0 }}>
+                          {L('النسبة %', '%')} <span style={{ color: 'var(--indigo)', fontWeight: 700 }}>(= {Math.round(((Number(ln.percentage || 0) / 100) * Number(newFormula.target_batch_size || 0)) * 100) / 100} kg)</span>
+                          <input type="number" step="0.01" min="0.01" max="100" required style={{ width: '100%', boxSizing: 'border-box' }} value={ln.percentage} onChange={e => {
+                            const next = [...newFormula.lines];
+                            next[idx] = {
+                              ...ln,
+                              percentage: e.target.value,
+                              weight_kg: Math.round(((Number(e.target.value || 0) / 100) * Number(newFormula.target_batch_size || 0)) * 1000) / 1000,
+                            };
+                            setNewFormula({ ...newFormula, lines: next });
+                          }}/>
+                        </label>
+                      )}
+                      <label style={{ fontSize: 11, minWidth: 0 }}>{L('الحرارة (اختياري)', 'Temp (optional)')}
+                        <input style={{ width: '100%', boxSizing: 'border-box' }} placeholder={L('بدون تسخين أو مثلاً 75°C', 'No heat, or e.g. 75°C')} value={ln.target_temp} onChange={e => {
+                          const next = [...newFormula.lines];
+                          next[idx] = { ...ln, target_temp: e.target.value };
+                          setNewFormula({ ...newFormula, lines: next });
+                        }}/>
+                      </label>
+                    </div>
+                    <input
+                      placeholder={L('وصف الخطوة: مثلاً تقليب فقط بدون تسخين، أو تسخن لـ 75°C...', 'Step instruction: e.g. Stir only (no heat), or heat to 75°C...')}
+                      value={ln.notes}
+                      onChange={e => {
+                        const next = [...newFormula.lines];
+                        next[idx] = { ...ln, notes: e.target.value };
+                        setNewFormula({ ...newFormula, lines: next });
+                      }}
+                      style={{ fontSize: 12, width: '100%', boxSizing: 'border-box' }}
+                    />
+                  </div>
+                ))}
+              </div>
+
+              <button type="submit" className="btn-primary">{L('حفظ التركيبة بالكامل ✓', 'Save Complete Formula ✓')}</button>
+            </form>
           </div>
         </div>
       )}

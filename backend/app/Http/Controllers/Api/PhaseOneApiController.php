@@ -3,235 +3,278 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
-use Illuminate\Http\Request;
-use Illuminate\Support\Facades\DB;
+use App\Services\AuditLogger;
 use Carbon\Carbon;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Hash;
 
 class PhaseOneApiController extends Controller
 {
-    /**
-     * Dashboard Overview Metrics & Line Status
-     */
-    public function getDashboard()
+    private function actorName(Request $request, string $fallback = 'System Operator'): string
     {
-        $activeBatches = DB::table('production_batches')->whereIn('status', ['Running', 'QC Hold', 'Changeover'])->count();
-        $quarantineLots = DB::table('lots')->where('status', 'Quarantine')->count();
-        
-        $expiringCount = DB::table('lots')
-            ->whereNotNull('expiry_date')
-            ->where('expiry_date', '<=', Carbon::now()->addDays(60))
-            ->count();
-
-        $pendingQARelease = DB::table('qc_samples')->where('status', 'Pending QA release')->count();
-
-        // Procurement & Inventory Financial Valuation breakdown
-        $totalValuation = (float)(DB::table('lots')
-            ->join('items', 'lots.item_id', '=', 'items.id')
-            ->selectRaw('SUM(lots.quantity * items.cost_per_unit) as val')
-            ->value('val') ?? 0);
-
-        $rawValuation = (float)(DB::table('lots')
-            ->join('items', 'lots.item_id', '=', 'items.id')
-            ->where('items.type', 'raw_material')
-            ->selectRaw('SUM(lots.quantity * items.cost_per_unit) as val')
-            ->value('val') ?? 0);
-
-        $pkgValuation = (float)(DB::table('lots')
-            ->join('items', 'lots.item_id', '=', 'items.id')
-            ->where('items.type', 'packaging')
-            ->selectRaw('SUM(lots.quantity * items.cost_per_unit) as val')
-            ->value('val') ?? 0);
-
-        $fgValuation = (float)(DB::table('lots')
-            ->join('items', 'lots.item_id', '=', 'items.id')
-            ->where('items.type', 'finished_good')
-            ->selectRaw('SUM(lots.quantity * items.cost_per_unit) as val')
-            ->value('val') ?? 0);
-
-        $activeSuppliers = DB::table('suppliers')->where('status', 'Active')->count();
-        $openInvoices = DB::table('purchase_invoices')->whereIn('status', ['Approved', 'Draft'])->count();
-
-        // Production lines with rich MES status
-        $lines = DB::table('production_batches')->get()->map(function ($b) {
-            $tone = 'approved';
-            $stage = 'Final Release & Packaging';
-            $operator = 'Marco Conti (Lead)';
-
-            if ($b->status === 'Running') {
-                $tone = 'info';
-                $stage = 'Phase 3: High-Shear Emulsification';
-                $operator = 'Elena Rossi (Chemist)';
-            } elseif ($b->status === 'QC Hold') {
-                $tone = 'warning';
-                $stage = 'Analytical Viscosity & Assay Verification';
-                $operator = 'Dr. Laura Bianchi (QC)';
-            } elseif ($b->status === 'Changeover') {
-                $tone = 'neutral';
-                $stage = 'CIP Sanitization & Tooling Change';
-                $operator = 'Roberto Bellini (Tech)';
-            }
-
-            return [
-                'line' => $b->line_code,
-                'product' => $b->product_name,
-                'batch' => $b->batch_number,
-                'start' => $b->start_time,
-                'end' => $b->end_time,
-                'progress' => $b->progress,
-                'status' => $b->status,
-                'stage' => $stage,
-                'operator' => $operator,
-                'tone' => $tone,
-            ];
-        });
-
-        // Environmental cleanroom telemetry (ISO 22716 standard)
-        $cleanrooms = [
-            ['suite' => 'Cleanroom Suite A (Mixing)', 'grade' => 'ISO Class 7', 'temp' => '20.4°C', 'humidity' => '46% RH', 'pressure' => '+28 Pa', 'status' => 'In-Spec', 'tone' => 'green'],
-            ['suite' => 'Cleanroom Suite B (Filling)', 'grade' => 'ISO Class 7', 'temp' => '19.8°C', 'humidity' => '44% RH', 'pressure' => '+32 Pa', 'status' => 'In-Spec', 'tone' => 'green'],
-            ['suite' => 'Purified WFI Water Loop', 'grade' => 'Ph. Eur / USP', 'temp' => '82.5°C', 'humidity' => '0.84 µS/cm', 'pressure' => '< 50 ppb TOC', 'status' => 'Passed', 'tone' => 'green'],
-        ];
-
-        $attention = [
-            ['title' => 'Quarantine QC Sampling', 'code' => 'RET-24018 (Retinol Liposomes)', 'due' => 'Awaiting assay test', 'tone' => 'warning', 'priority' => 'P1 HIGH'],
-            ['title' => 'FEFO Expiry Consumption', 'code' => 'GLY-8821-IT (Glycerin 99.5%)', 'due' => 'Expiring within 60 days', 'tone' => 'danger', 'priority' => 'P2 URGENT'],
-            ['title' => 'Dispensing Scale WS-02', 'code' => 'Batch B-25-0415 (L01)', 'due' => 'Step 3 nitrogen active', 'tone' => 'info', 'priority' => 'P3 IN-MES'],
-            ['title' => 'QA Analytical Release', 'code' => 'Batch B-25-0398 (L03)', 'due' => 'COA ready for digital sign', 'tone' => 'approved', 'priority' => 'P3 READY'],
-        ];
-
-        if ($openInvoices > 0) {
-            $recentInv = DB::table('purchase_invoices')->where('status', 'Approved')->orderBy('created_at', 'desc')->first();
-            if ($recentInv) {
-                $attention[] = [
-                    'title' => 'Incoming Vendor Shipment',
-                    'code' => "{$recentInv->invoice_number} ({$recentInv->supplier_name})",
-                    'due' => 'Ready for warehouse receipt',
-                    'tone' => 'info',
-                    'priority' => 'P2 LOGISTICS',
-                ];
-            }
-        }
-
-        // Multi-Timeframe Data Models (Shift A Live, This Week, Month to Date)
-        $ranges = [
-            'shift' => [
-                'title' => 'Shift A (Live Compounding 06:00 - 18:00)',
-                'chartSubtitle' => 'Hourly compounding volume during Shift A (06:00 - 18:00) vs shift plan',
-                'oee' => ['availability' => 96.2, 'performance' => 90.8, 'quality' => 99.7, 'overall' => 86.4],
-                'trend' => [
-                    ['day' => '06:00', 'output' => 190, 'target' => 160, 'yield' => 99.4],
-                    ['day' => '08:00', 'output' => 280, 'target' => 250, 'yield' => 99.1],
-                    ['day' => '10:00', 'output' => 350, 'target' => 310, 'yield' => 99.6],
-                    ['day' => '12:00', 'output' => 240, 'target' => 220, 'yield' => 99.3],
-                    ['day' => '14:00', 'output' => 370, 'target' => 330, 'yield' => 99.8],
-                    ['day' => '16:00', 'output' => 260, 'target' => 230, 'yield' => 99.5],
-                    ['day' => '18:00', 'output' => 150, 'target' => 100, 'yield' => 99.7],
-                ],
-                'metrics' => [
-                    ['label' => 'Active Batches in Shift A', 'value' => (string)$activeBatches, 'detail' => 'Lines L01, L02, L04 running', 'delta' => 'All stations manned', 'deltaTone' => 'up', 'icon' => 'scale', 'tone' => 'blue', 'spark' => [40, 55, 70, 65, 80, 90, 95]],
-                    ['label' => 'Shift Compounding Volume', 'value' => '1,840 L', 'detail' => 'Target: 1,600 L (+240 L)', 'delta' => '+15% shift quota', 'deltaTone' => 'up', 'icon' => 'box', 'tone' => 'indigo', 'spark' => [20, 35, 55, 45, 75, 85, 95]],
-                    ['label' => 'Shift A Live OEE Efficiency', 'value' => '86.4%', 'detail' => 'Avail: 96% · Qual: 99.7%', 'delta' => 'Exceeding target', 'deltaTone' => 'up', 'icon' => 'sparkles', 'tone' => 'green', 'spark' => [80, 82, 85, 84, 86, 88, 86]],
-                    ['label' => 'Quarantine Lots in Bay Q01', 'value' => (string)$quarantineLots, 'detail' => 'Sampled at 08:30 by QA', 'delta' => 'Assay in progress', 'deltaTone' => 'neutral', 'icon' => 'clock', 'tone' => 'amber', 'spark' => [3, 2, 2, 1, 1, 1, 1]],
-                    ['label' => 'Hourly FEFO Lots Staged', 'value' => '6 Lots', 'detail' => 'Staged for lines L01 & L02', 'delta' => 'No stockouts', 'deltaTone' => 'up', 'icon' => 'alert', 'tone' => 'rose', 'spark' => [1, 2, 3, 4, 5, 6, 6]],
-                    ['label' => 'Floor Operators on Shift', 'value' => '18 Techs', 'detail' => 'Chemist: Elena Rossi', 'delta' => '100% attendance', 'deltaTone' => 'up', 'icon' => 'shield', 'tone' => 'purple', 'spark' => [18, 18, 18, 18, 18, 18, 18]],
-                ],
-            ],
-            'week' => [
-                'title' => 'This Week (7-Day Manufacturing Schedule)',
-                'chartSubtitle' => 'Daily compounding volume (Liters) vs target schedule across all lines',
-                'oee' => ['availability' => 94.2, 'performance' => 89.6, 'quality' => 99.4, 'overall' => 84.0],
-                'trend' => [
-                    ['day' => 'Mon', 'output' => 1420, 'target' => 1350, 'yield' => 99.1],
-                    ['day' => 'Tue', 'output' => 1680, 'target' => 1450, 'yield' => 98.8],
-                    ['day' => 'Wed', 'output' => 1840, 'target' => 1600, 'yield' => 99.4],
-                    ['day' => 'Thu', 'output' => 1620, 'target' => 1500, 'yield' => 99.2],
-                    ['day' => 'Fri', 'output' => 1950, 'target' => 1700, 'yield' => 99.7],
-                    ['day' => 'Sat', 'output' => 1290, 'target' => 1200, 'yield' => 99.0],
-                    ['day' => 'Sun', 'output' => 840,  'target' => 800,  'yield' => 99.5],
-                ],
-                'metrics' => [
-                    ['label' => 'Active Manufacturing Batches', 'value' => (string)$activeBatches, 'detail' => 'Lines L01, L02, L04 running', 'delta' => '+1 vs yesterday', 'deltaTone' => 'up', 'icon' => 'scale', 'tone' => 'blue', 'spark' => [30, 45, 60, 50, 75, 80, 95]],
-                    ['label' => 'Total Inventory Valuation', 'value' => '€' . number_format($totalValuation, 0), 'detail' => '21 items in active catalog', 'delta' => '+4.8% vs last month', 'deltaTone' => 'up', 'icon' => 'box', 'tone' => 'indigo', 'spark' => [52, 54, 58, 60, 61, 63, 65]],
-                    ['label' => 'Overall Plant OEE Efficiency', 'value' => '84.0%', 'detail' => 'Avail: 94% · Qual: 99.4%', 'delta' => 'World Class GMP', 'deltaTone' => 'up', 'icon' => 'sparkles', 'tone' => 'green', 'spark' => [78, 80, 82, 81, 83, 85, 85]],
-                    ['label' => 'Quarantine Lots in Bay Q01', 'value' => (string)$quarantineLots, 'detail' => 'Needs urgent QC sampling', 'delta' => 'Awaiting lab testing', 'deltaTone' => 'neutral', 'icon' => 'clock', 'tone' => 'amber', 'spark' => [4, 3, 2, 2, 1, 1, 1]],
-                    ['label' => 'FEFO Expiry Alerts (<60d)', 'value' => (string)$expiringCount, 'detail' => 'Expiring lots in storage', 'delta' => 'Priority staging required', 'deltaTone' => 'down', 'icon' => 'alert', 'tone' => 'rose', 'spark' => [18, 16, 15, 14, 14, 14, 14]],
-                    ['label' => 'Qualified Factory Vendors', 'value' => (string)$activeSuppliers, 'detail' => "{$openInvoices} open POs in transit", 'delta' => 'ISO 22716 certified', 'deltaTone' => 'up', 'icon' => 'shield', 'tone' => 'purple', 'spark' => [5, 5, 6, 6, 7, 7, 7]],
-                ],
-            ],
-            'month' => [
-                'title' => 'Month to Date (30-Day Plant Aggregates)',
-                'chartSubtitle' => 'Weekly cumulative output (Liters) against monthly plant manufacturing quota',
-                'oee' => ['availability' => 95.0, 'performance' => 90.8, 'quality' => 99.5, 'overall' => 85.8],
-                'trend' => [
-                    ['day' => 'Week 1', 'output' => 9850,  'target' => 9200,  'yield' => 99.0],
-                    ['day' => 'Week 2', 'output' => 10420, 'target' => 9800,  'yield' => 99.3],
-                    ['day' => 'Week 3', 'output' => 10640, 'target' => 9600,  'yield' => 99.4],
-                    ['day' => 'Week 4', 'output' => 11200, 'target' => 10500, 'yield' => 99.6],
-                    ['day' => 'Week 5', 'output' => 10800, 'target' => 10000, 'yield' => 99.5],
-                ],
-                'metrics' => [
-                    ['label' => 'Batches Manufactured MTD', 'value' => '28 Batches', 'detail' => '52,910 Liters total bulk', 'delta' => '+8.4% above quota', 'deltaTone' => 'up', 'icon' => 'scale', 'tone' => 'blue', 'spark' => [5, 11, 17, 23, 28]],
-                    ['label' => 'Material Asset Turnover MTD', 'value' => '€248,500', 'detail' => 'Inventory consumed in recipes', 'delta' => 'High rotation rate', 'deltaTone' => 'up', 'icon' => 'box', 'tone' => 'indigo', 'spark' => [45, 95, 148, 195, 248]],
-                    ['label' => 'Monthly Average Plant OEE', 'value' => '85.2%', 'detail' => 'Avail: 95% · Qual: 99.5%', 'delta' => '+1.2% vs last month', 'deltaTone' => 'up', 'icon' => 'sparkles', 'tone' => 'green', 'spark' => [82, 83, 85, 86, 85]],
-                    ['label' => 'Total QA Lots Released MTD', 'value' => '26 Lots', 'detail' => 'Zero critical recall hold', 'delta' => '100% GMP compliance', 'deltaTone' => 'up', 'icon' => 'shield', 'tone' => 'green', 'spark' => [4, 9, 15, 20, 26]],
-                    ['label' => 'FEFO Lots Consumed Safely', 'value' => '32 Lots', 'detail' => 'No expired write-offs', 'delta' => '€0.00 shelf loss', 'deltaTone' => 'up', 'icon' => 'alert', 'tone' => 'amber', 'spark' => [6, 12, 19, 26, 32]],
-                    ['label' => 'Cleared Vendor Invoices MTD', 'value' => '€54,200', 'detail' => 'Invoices processed & paid', 'delta' => 'All accounts current', 'deltaTone' => 'up', 'icon' => 'file', 'tone' => 'purple', 'spark' => [12, 22, 34, 45, 54]],
-                ],
-            ],
-        ];
-
-        return response()->json([
-            'metrics' => $ranges['week']['metrics'],
-            'lines' => $lines,
-            'attention' => $attention,
-            'oee' => $ranges['week']['oee'],
-            'weeklyTrend' => $ranges['week']['trend'],
-            'ranges' => $ranges,
-            'cleanrooms' => $cleanrooms,
-            'valuationBreakdown' => [
-                'total' => $totalValuation,
-                'raw_materials' => $rawValuation,
-                'packaging' => $pkgValuation,
-                'finished_goods' => $fgValuation,
-            ],
-        ]);
+        return $request->user()?->name ?? $fallback;
     }
 
     /**
-     * Get All Items Master Data
+     * Dashboard Overview Metrics, Live Lines, Real Alerts & Demand Ranking
+     * Cached briefly (15s) and invalidated on every state mutation.
+     */
+    public function getDashboard()
+    {
+        $payload = Cache::remember('erp_dashboard_summary', 15, function () {
+            $today = Carbon::today()->toDateString();
+            $in30Days = Carbon::today()->addDays(30)->toDateString();
+            $in60Days = Carbon::today()->addDays(60)->toDateString();
+
+            // 1. Single aggregate query for all lot counts
+            $lotStats = DB::table('lots')
+                ->selectRaw("
+                    COUNT(*) as total_lots,
+                    SUM(CASE WHEN status = 'Quarantine' THEN 1 ELSE 0 END) as quarantine_lots,
+                    SUM(CASE WHEN status = 'Approved' AND quantity > 0 THEN 1 ELSE 0 END) as approved_lots,
+                    SUM(CASE WHEN status = 'Approved' AND quantity > 0 AND expiry_date IS NOT NULL AND expiry_date <= ? THEN 1 ELSE 0 END) as expiring_60,
+                    SUM(CASE WHEN status = 'Approved' AND quantity > 0 AND expiry_date IS NOT NULL AND expiry_date <= ? AND expiry_date >= ? THEN 1 ELSE 0 END) as expiring_30
+                ", [$in60Days, $in30Days, $today])
+                ->first();
+
+            // 2. Single aggregate query for valuation breakdown & finished goods kg/units
+            $valRow = DB::table('lots')
+                ->join('items', 'lots.item_id', '=', 'items.id')
+                ->selectRaw("
+                    COALESCE(SUM(lots.quantity * items.cost_per_unit), 0) as total_val,
+                    COALESCE(SUM(CASE WHEN items.type = 'raw_material' THEN lots.quantity * items.cost_per_unit ELSE 0 END), 0) as raw_val,
+                    COALESCE(SUM(CASE WHEN items.type = 'packaging' THEN lots.quantity * items.cost_per_unit ELSE 0 END), 0) as pkg_val,
+                    COALESCE(SUM(CASE WHEN items.type = 'finished_good' THEN lots.quantity * items.cost_per_unit ELSE 0 END), 0) as fg_val,
+                    COALESCE(SUM(CASE WHEN items.type = 'finished_good' AND lots.status = 'Approved' THEN lots.quantity ELSE 0 END), 0) as fg_approved_qty
+                ")
+                ->first();
+
+            $activeBatches = DB::table('production_batches')
+                ->whereIn('status', ['Scheduled', 'Running', 'QC Hold', 'Changeover'])
+                ->count();
+            $pendingQARelease = DB::table('qc_samples')->where('status', 'Pending QA release')->count();
+            $activeSuppliers = DB::table('suppliers')->where('status', 'Active')->count();
+            $openInvoices = DB::table('purchase_invoices')->whereIn('status', ['Approved', 'Draft'])->count();
+            $itemsCount = DB::table('items')->count();
+
+            // Production lines (active & recent)
+            $batches = DB::table('production_batches')->orderByDesc('id')->limit(12)->get();
+            $lines = $batches->map(function ($b) {
+                $tone = 'approved';
+                $stage = 'Final Release & Packaging';
+                if ($b->status === 'Running') {
+                    $tone = 'info';
+                    $stage = 'Active Compounding & Dispensing';
+                } elseif ($b->status === 'QC Hold') {
+                    $tone = 'warning';
+                    $stage = 'Analytical Viscosity & Assay Hold';
+                } elseif ($b->status === 'Changeover') {
+                    $tone = 'neutral';
+                    $stage = 'CIP Sanitization & Line Changeover';
+                } elseif ($b->status === 'Scheduled') {
+                    $tone = 'info';
+                    $stage = 'Staged for Weighing Station WS-02';
+                }
+
+                return [
+                    'line' => $b->line_code,
+                    'product' => $b->product_name,
+                    'batch' => $b->batch_number,
+                    'start' => $b->start_time,
+                    'end' => $b->end_time,
+                    'progress' => (int)$b->progress,
+                    'status' => $b->status,
+                    'stage' => $stage,
+                    'tone' => $tone,
+                ];
+            });
+
+            // Real DB-driven Attention Alerts (zero hardcoded fake alerts)
+            $attention = [];
+
+            $qLots = DB::table('lots')
+                ->join('items', 'lots.item_id', '=', 'items.id')
+                ->where('lots.status', 'Quarantine')
+                ->select('lots.lot_number', 'items.name', 'lots.quantity', 'lots.unit')
+                ->orderBy('lots.created_at')
+                ->limit(3)
+                ->get();
+            foreach ($qLots as $ql) {
+                $attention[] = [
+                    'title' => 'Quarantine QC Gate',
+                    'code' => "{$ql->lot_number} ({$ql->name})",
+                    'due' => "{$ql->quantity} {$ql->unit} awaiting QC",
+                    'tone' => 'warning',
+                    'priority' => 'P1 QC GATE',
+                    'target' => 'inventory',
+                ];
+            }
+
+            $expLots = DB::table('lots')
+                ->join('items', 'lots.item_id', '=', 'items.id')
+                ->where('lots.status', 'Approved')
+                ->where('lots.quantity', '>', 0)
+                ->whereNotNull('lots.expiry_date')
+                ->where('lots.expiry_date', '<=', $in60Days)
+                ->select('lots.lot_number', 'items.name', 'lots.expiry_date')
+                ->orderBy('lots.expiry_date')
+                ->limit(3)
+                ->get();
+            foreach ($expLots as $el) {
+                $isExpired = $el->expiry_date < $today;
+                $attention[] = [
+                    'title' => $isExpired ? 'Expired Stock Lock' : 'FEFO Expiry Alert',
+                    'code' => "{$el->lot_number} ({$el->name})",
+                    'due' => $isExpired ? "Expired {$el->expiry_date}" : "Expires {$el->expiry_date}",
+                    'tone' => 'danger',
+                    'priority' => $isExpired ? 'P0 EXPIRED' : 'P2 FEFO',
+                    'target' => 'inventory',
+                ];
+            }
+
+            $pendingSamples = DB::table('qc_samples')
+                ->where('status', 'Pending QA release')
+                ->orderBy('created_at')
+                ->limit(2)
+                ->get();
+            foreach ($pendingSamples as $ps) {
+                $attention[] = [
+                    'title' => 'QA Batch Release Pending',
+                    'code' => "{$ps->sample_number} · Batch {$ps->batch_number}",
+                    'due' => $ps->product_name,
+                    'tone' => 'info',
+                    'priority' => 'P2 QA SIGN',
+                    'target' => 'quality',
+                ];
+            }
+
+            $openPos = DB::table('purchase_invoices')
+                ->whereIn('status', ['Approved', 'Draft'])
+                ->orderByDesc('created_at')
+                ->limit(2)
+                ->get();
+            foreach ($openPos as $po) {
+                $attention[] = [
+                    'title' => 'Open Vendor Shipment',
+                    'code' => "{$po->invoice_number} ({$po->supplier_name})",
+                    'due' => 'Ready for Quarantine receipt',
+                    'tone' => 'info',
+                    'priority' => 'P3 LOGISTICS',
+                    'target' => 'procurement',
+                ];
+            }
+
+            // Sales & Demand Aggregation
+            $pendingOrdersCount = DB::table('sales_orders')->where('status', 'Pending')->count();
+            $demandRanking = DB::table('sales_orders')
+                ->where('status', '!=', 'Cancelled')
+                ->selectRaw('product_name, SUM(quantity) as total_demanded, COUNT(*) as order_count')
+                ->groupBy('product_name')
+                ->orderByDesc('total_demanded')
+                ->get();
+
+            $totalValuation = round((float)$valRow->total_val, 2);
+            $rawValuation = round((float)$valRow->raw_val, 2);
+            $pkgValuation = round((float)$valRow->pkg_val, 2);
+            $fgValuation = round((float)$valRow->fg_val, 2);
+            $finishedGoodsQty = round((float)$valRow->fg_approved_qty, 1);
+
+            $quarantineLots = (int)$lotStats->quarantine_lots;
+            $approvedLotsCount = (int)$lotStats->approved_lots;
+            $expiringCount = (int)$lotStats->expiring_60;
+
+            return [
+                'lines' => $lines,
+                'attention' => $attention,
+                'valuationBreakdown' => [
+                    'total' => $totalValuation,
+                    'raw_materials' => $rawValuation,
+                    'packaging' => $pkgValuation,
+                    'finished_goods' => $fgValuation,
+                ],
+                'cycleStats' => [
+                    'openInvoices' => $openInvoices,
+                    'quarantineLots' => $quarantineLots,
+                    'approvedLots' => $approvedLotsCount,
+                    'activeBatches' => $activeBatches,
+                    'pendingQA' => $pendingQARelease,
+                    'finishedGoodsKg' => $finishedGoodsQty,
+                    'pendingOrders' => $pendingOrdersCount,
+                    'activeSuppliers' => $activeSuppliers,
+                    'expiring60' => $expiringCount,
+                    'itemsCount' => $itemsCount,
+                ],
+                'demandRanking' => $demandRanking,
+            ];
+        });
+
+        return response()->json($payload);
+    }
+
+    /**
+     * Get All Items Master Data (Single Aggregate Query - Zero N+1)
      */
     public function getItems()
     {
         $items = DB::table('items')
-            ->select('id', 'code', 'name', 'type', 'inci_name', 'technical_name', 'function', 'cas_number', 'allergens', 'unit', 'cost_per_unit')
-            ->orderBy('name')
+            ->leftJoin('lots', 'items.id', '=', 'lots.item_id')
+            ->select(
+                'items.id',
+                'items.code',
+                'items.name',
+                'items.type',
+                'items.inci_name',
+                'items.technical_name',
+                'items.function',
+                'items.cas_number',
+                'items.allergens',
+                'items.unit',
+                'items.cost_per_unit',
+                DB::raw('COALESCE(SUM(lots.quantity), 0) as total_stock'),
+                DB::raw("COALESCE(SUM(CASE WHEN lots.status = 'Approved' THEN lots.quantity ELSE 0 END), 0) as approved_stock"),
+                DB::raw("COALESCE(SUM(CASE WHEN lots.status = 'Quarantine' THEN lots.quantity ELSE 0 END), 0) as quarantine_stock"),
+                DB::raw('COUNT(lots.id) as lots_count')
+            )
+            ->groupBy(
+                'items.id',
+                'items.code',
+                'items.name',
+                'items.type',
+                'items.inci_name',
+                'items.technical_name',
+                'items.function',
+                'items.cas_number',
+                'items.allergens',
+                'items.unit',
+                'items.cost_per_unit'
+            )
+            ->orderBy('items.name')
             ->get()
             ->map(function ($item) {
-                $totalStock = DB::table('lots')->where('item_id', $item->id)->sum('quantity');
-                $lotsCount = DB::table('lots')->where('item_id', $item->id)->count();
-                $item->total_stock = (float)$totalStock;
-                $item->lots_count = $lotsCount;
+                $item->total_stock = (float)$item->total_stock;
+                $item->approved_stock = (float)$item->approved_stock;
+                $item->quarantine_stock = (float)$item->quarantine_stock;
+                $item->lots_count = (int)$item->lots_count;
                 return $item;
             });
 
         return response()->json($items);
     }
 
-    /**
-     * Store New Master Item
-     */
     public function storeItem(Request $request)
     {
         $validated = $request->validate([
-            'code' => 'required|string|unique:items,code',
-            'name' => 'required|string',
+            'code' => 'required|string|max:64|unique:items,code',
+            'name' => 'required|string|max:255',
             'type' => 'required|in:raw_material,packaging,bulk_semi_finished,finished_good',
-            'unit' => 'required|string',
-            'inci_name' => 'nullable|string',
-            'technical_name' => 'nullable|string',
-            'function' => 'nullable|string',
-            'cas_number' => 'nullable|string',
-            'allergens' => 'nullable|string',
+            'unit' => 'required|string|max:32',
+            'inci_name' => 'nullable|string|max:255',
+            'technical_name' => 'nullable|string|max:255',
+            'function' => 'nullable|string|max:120',
+            'cas_number' => 'nullable|string|max:64',
+            'allergens' => 'nullable|string|max:255',
             'cost_per_unit' => 'nullable|numeric|min:0',
         ]);
 
@@ -251,6 +294,9 @@ class PhaseOneApiController extends Controller
         ]);
 
         $item = DB::table('items')->where('id', $id)->first();
+        AuditLogger::log($request, 'item.created', 'item', $item->code, "Created master item {$item->name}", null, (array)$item);
+        AuditLogger::clearDashboardCache();
+
         return response()->json([
             'success' => true,
             'message' => "Item '{$item->name}' ({$item->code}) created successfully.",
@@ -258,9 +304,6 @@ class PhaseOneApiController extends Controller
         ], 201);
     }
 
-    /**
-     * Update Existing Master Item
-     */
     public function updateItem(Request $request, $id)
     {
         $item = DB::table('items')->where('id', $id)->first();
@@ -269,15 +312,15 @@ class PhaseOneApiController extends Controller
         }
 
         $validated = $request->validate([
-            'code' => 'required|string|unique:items,code,' . $id,
-            'name' => 'required|string',
+            'code' => 'required|string|max:64|unique:items,code,' . $id,
+            'name' => 'required|string|max:255',
             'type' => 'required|in:raw_material,packaging,bulk_semi_finished,finished_good',
-            'unit' => 'required|string',
-            'inci_name' => 'nullable|string',
-            'technical_name' => 'nullable|string',
-            'function' => 'nullable|string',
-            'cas_number' => 'nullable|string',
-            'allergens' => 'nullable|string',
+            'unit' => 'required|string|max:32',
+            'inci_name' => 'nullable|string|max:255',
+            'technical_name' => 'nullable|string|max:255',
+            'function' => 'nullable|string|max:120',
+            'cas_number' => 'nullable|string|max:64',
+            'allergens' => 'nullable|string|max:255',
             'cost_per_unit' => 'nullable|numeric|min:0',
         ]);
 
@@ -296,6 +339,9 @@ class PhaseOneApiController extends Controller
         ]);
 
         $updated = DB::table('items')->where('id', $id)->first();
+        AuditLogger::log($request, 'item.updated', 'item', $updated->code, "Updated master item {$updated->name}", (array)$item, (array)$updated);
+        AuditLogger::clearDashboardCache();
+
         return response()->json([
             'success' => true,
             'message' => "Item '{$updated->name}' updated successfully.",
@@ -303,73 +349,106 @@ class PhaseOneApiController extends Controller
         ]);
     }
 
-    /**
-     * Delete Master Item Completely
-     */
-    public function deleteItem($id)
+    public function deleteItem(Request $request, $id)
     {
         $item = DB::table('items')->where('id', $id)->first();
         if (!$item) {
             return response()->json(['error' => 'Item not found'], 404);
         }
 
-        // Clean up lots and ledger
-        $lots = DB::table('lots')->where('item_id', $id)->get();
-        foreach ($lots as $lot) {
-            DB::table('inventory_ledger')->where('lot_id', $lot->id)->delete();
-            DB::table('lots')->where('id', $lot->id)->delete();
+        $hasRefs = DB::table('lots')->where('item_id', $id)->exists()
+            || DB::table('formulation_lines')->where('item_id', $id)->exists()
+            || DB::table('purchase_invoice_items')->where('item_id', $id)->exists();
+
+        if ($hasRefs) {
+            return response()->json([
+                'error' => "GMP Integrity: Cannot delete item '{$item->name}' because it has inventory lots, formulation lines, or purchase history.",
+                'error_ar' => "حماية البيانات (GMP): لا يمكن حذف الصنف '{$item->name}' لارتباطه بلوتات مخزون أو تركيبات أو فواتير شراء.",
+            ], 422);
         }
-        DB::table('formulation_lines')->where('item_id', $id)->delete();
+
         DB::table('items')->where('id', $id)->delete();
+        AuditLogger::log($request, 'item.deleted', 'item', $item->code, "Deleted unused master item {$item->name}", (array)$item, null);
+        AuditLogger::clearDashboardCache();
 
         return response()->json([
             'success' => true,
-            'message' => "Item '{$item->name}' ({$item->code}) permanently deleted.",
+            'message' => "Item '{$item->name}' ({$item->code}) deleted.",
         ]);
     }
 
     /**
-     * Get All Suppliers
+     * Get All Suppliers (Single Aggregate Query - Zero N+1)
      */
     public function getSuppliers()
     {
         $suppliers = DB::table('suppliers')
-            ->orderBy('name')
+            ->leftJoin('purchase_invoices', 'suppliers.id', '=', 'purchase_invoices.supplier_id')
+            ->select(
+                'suppliers.id',
+                'suppliers.code',
+                'suppliers.name',
+                'suppliers.contact_person',
+                'suppliers.phone',
+                'suppliers.email',
+                'suppliers.address',
+                'suppliers.materials_supplied',
+                'suppliers.payment_terms',
+                'suppliers.tax_number',
+                'suppliers.status',
+                'suppliers.notes',
+                'suppliers.created_at',
+                DB::raw('COUNT(purchase_invoices.id) as invoices_count'),
+                DB::raw('COALESCE(SUM(purchase_invoices.total_amount), 0) as total_billed')
+            )
+            ->groupBy(
+                'suppliers.id',
+                'suppliers.code',
+                'suppliers.name',
+                'suppliers.contact_person',
+                'suppliers.phone',
+                'suppliers.email',
+                'suppliers.address',
+                'suppliers.materials_supplied',
+                'suppliers.payment_terms',
+                'suppliers.tax_number',
+                'suppliers.status',
+                'suppliers.notes',
+                'suppliers.created_at'
+            )
+            ->orderBy('suppliers.name')
             ->get()
             ->map(function ($sup) {
-                $invoicesCount = DB::table('purchase_invoices')->where('supplier_id', $sup->id)->count();
-                $totalBilled = DB::table('purchase_invoices')->where('supplier_id', $sup->id)->sum('total_amount');
-                $sup->invoices_count = $invoicesCount;
-                $sup->total_billed = (float)$totalBilled;
+                $sup->invoices_count = (int)$sup->invoices_count;
+                $sup->total_billed = round((float)$sup->total_billed, 2);
                 return $sup;
             });
 
         return response()->json($suppliers);
     }
 
-    /**
-     * Store New Supplier
-     */
     public function storeSupplier(Request $request)
     {
         $validated = $request->validate([
-            'name' => 'required|string',
-            'code' => 'nullable|string',
-            'contact_person' => 'nullable|string',
-            'phone' => 'nullable|string',
-            'email' => 'nullable|string',
-            'address' => 'nullable|string',
-            'materials_supplied' => 'required|string',
-            'payment_terms' => 'nullable|string',
-            'tax_number' => 'nullable|string',
+            'name' => 'required|string|max:255',
+            'code' => 'nullable|string|max:64|unique:suppliers,code',
+            'contact_person' => 'nullable|string|max:120',
+            'phone' => 'nullable|string|max:64',
+            'email' => 'nullable|email|max:120',
+            'address' => 'nullable|string|max:255',
+            'materials_supplied' => 'nullable|string|max:1000',
+            'payment_terms' => 'nullable|string|max:80',
+            'tax_number' => 'nullable|string|max:64',
             'status' => 'nullable|in:Active,Under Review,Suspended',
-            'notes' => 'nullable|string',
+            'notes' => 'nullable|string|max:1000',
         ]);
 
-        $code = !empty($validated['code']) ? trim($validated['code']) : 'SUP-' . strtoupper(substr(preg_replace('/[^a-zA-Z]/', '', $validated['name']), 0, 4)) . '-' . rand(100, 999);
-
-        if (DB::table('suppliers')->where('code', $code)->exists()) {
-            $code .= '-' . rand(10, 99);
+        $baseCode = !empty($validated['code'])
+            ? trim($validated['code'])
+            : 'SUP-' . strtoupper(substr(preg_replace('/[^a-zA-Z]/', '', $validated['name']) ?: 'VND', 0, 4)) . '-' . random_int(100, 999);
+        $code = $baseCode;
+        while (DB::table('suppliers')->where('code', $code)->exists()) {
+            $code = $baseCode . '-' . random_int(10, 99);
         }
 
         $id = DB::table('suppliers')->insertGetId([
@@ -379,7 +458,7 @@ class PhaseOneApiController extends Controller
             'phone' => $validated['phone'] ?? null,
             'email' => $validated['email'] ?? null,
             'address' => $validated['address'] ?? null,
-            'materials_supplied' => $validated['materials_supplied'],
+            'materials_supplied' => $validated['materials_supplied'] ?? $request->input('category', 'Raw Material'),
             'payment_terms' => $validated['payment_terms'] ?? 'Net 30 Days',
             'tax_number' => $validated['tax_number'] ?? null,
             'status' => $validated['status'] ?? 'Active',
@@ -389,6 +468,9 @@ class PhaseOneApiController extends Controller
         ]);
 
         $supplier = DB::table('suppliers')->where('id', $id)->first();
+        AuditLogger::log($request, 'supplier.created', 'supplier', $supplier->code, "Registered supplier {$supplier->name}");
+        AuditLogger::clearDashboardCache();
+
         return response()->json([
             'success' => true,
             'message' => "Supplier '{$supplier->name}' ({$supplier->code}) registered successfully.",
@@ -396,9 +478,6 @@ class PhaseOneApiController extends Controller
         ], 201);
     }
 
-    /**
-     * Update Supplier
-     */
     public function updateSupplier(Request $request, $id)
     {
         $supplier = DB::table('suppliers')->where('id', $id)->first();
@@ -407,17 +486,17 @@ class PhaseOneApiController extends Controller
         }
 
         $validated = $request->validate([
-            'name' => 'required|string',
-            'code' => 'required|string',
-            'contact_person' => 'nullable|string',
-            'phone' => 'nullable|string',
-            'email' => 'nullable|string',
-            'address' => 'nullable|string',
-            'materials_supplied' => 'required|string',
-            'payment_terms' => 'nullable|string',
-            'tax_number' => 'nullable|string',
+            'name' => 'required|string|max:255',
+            'code' => 'required|string|max:64|unique:suppliers,code,' . $id,
+            'contact_person' => 'nullable|string|max:120',
+            'phone' => 'nullable|string|max:64',
+            'email' => 'nullable|email|max:120',
+            'address' => 'nullable|string|max:255',
+            'materials_supplied' => 'nullable|string|max:1000',
+            'payment_terms' => 'nullable|string|max:80',
+            'tax_number' => 'nullable|string|max:64',
             'status' => 'nullable|in:Active,Under Review,Suspended',
-            'notes' => 'nullable|string',
+            'notes' => 'nullable|string|max:1000',
         ]);
 
         DB::table('suppliers')->where('id', $id)->update([
@@ -427,7 +506,7 @@ class PhaseOneApiController extends Controller
             'phone' => $validated['phone'] ?? null,
             'email' => $validated['email'] ?? null,
             'address' => $validated['address'] ?? null,
-            'materials_supplied' => $validated['materials_supplied'],
+            'materials_supplied' => $validated['materials_supplied'] ?? $supplier->materials_supplied,
             'payment_terms' => $validated['payment_terms'] ?? 'Net 30 Days',
             'tax_number' => $validated['tax_number'] ?? null,
             'status' => $validated['status'] ?? 'Active',
@@ -436,6 +515,9 @@ class PhaseOneApiController extends Controller
         ]);
 
         $updated = DB::table('suppliers')->where('id', $id)->first();
+        AuditLogger::log($request, 'supplier.updated', 'supplier', $updated->code, "Updated supplier {$updated->name}", (array)$supplier, (array)$updated);
+        AuditLogger::clearDashboardCache();
+
         return response()->json([
             'success' => true,
             'message' => "Supplier '{$updated->name}' updated successfully.",
@@ -443,18 +525,23 @@ class PhaseOneApiController extends Controller
         ]);
     }
 
-    /**
-     * Delete Supplier
-     */
-    public function deleteSupplier($id)
+    public function deleteSupplier(Request $request, $id)
     {
         $supplier = DB::table('suppliers')->where('id', $id)->first();
         if (!$supplier) {
             return response()->json(['error' => 'Supplier not found'], 404);
         }
 
-        DB::table('purchase_invoices')->where('supplier_id', $id)->update(['supplier_id' => null]);
+        if (DB::table('purchase_invoices')->where('supplier_id', $id)->exists()) {
+            return response()->json([
+                'error' => "Cannot delete supplier '{$supplier->name}' with existing purchase invoices. Set status to Suspended instead.",
+                'error_ar' => "لا يمكن حذف المورد '{$supplier->name}' لوجود فواتير شراء مسجلة. يمكنك إيقاف حالته (Suspended).",
+            ], 422);
+        }
+
         DB::table('suppliers')->where('id', $id)->delete();
+        AuditLogger::log($request, 'supplier.deleted', 'supplier', $supplier->code, "Deleted supplier {$supplier->name}");
+        AuditLogger::clearDashboardCache();
 
         return response()->json([
             'success' => true,
@@ -463,37 +550,55 @@ class PhaseOneApiController extends Controller
     }
 
     /**
-     * Get All Purchase Invoices / Orders
+     * Get All Purchase Invoices / Orders (Batch Eager Load + Supplier Meta - Zero N+1)
      */
     public function getInvoices()
     {
         $invoices = DB::table('purchase_invoices')
-            ->orderBy('created_at', 'desc')
-            ->get()
-            ->map(function ($inv) {
-                $items = DB::table('purchase_invoice_items')->where('purchase_invoice_id', $inv->id)->get();
-                $inv->items = $items;
-                $inv->items_count = $items->count();
-                return $inv;
-            });
+            ->leftJoin('suppliers', 'purchase_invoices.supplier_id', '=', 'suppliers.id')
+            ->select(
+                'purchase_invoices.*',
+                'suppliers.code as supplier_code',
+                'suppliers.contact_person as supplier_contact',
+                'suppliers.phone as supplier_phone',
+                'suppliers.email as supplier_email',
+                'suppliers.address as supplier_address',
+                'suppliers.tax_number as supplier_tax_number',
+                'suppliers.payment_terms as supplier_payment_terms'
+            )
+            ->orderByDesc('purchase_invoices.created_at')
+            ->orderByDesc('purchase_invoices.id')
+            ->get();
 
-        return response()->json($invoices);
+        $invoiceIds = $invoices->pluck('id')->all();
+        $itemsByInvoice = $invoiceIds
+            ? DB::table('purchase_invoice_items')
+                ->whereIn('purchase_invoice_id', $invoiceIds)
+                ->get()
+                ->groupBy('purchase_invoice_id')
+            : collect();
+
+        $result = $invoices->map(function ($inv) use ($itemsByInvoice) {
+            $lines = $itemsByInvoice->get($inv->id, collect())->values();
+            $inv->items = $lines;
+            $inv->items_count = $lines->count();
+            return $inv;
+        });
+
+        return response()->json($result);
     }
 
-    /**
-     * Store Purchase Invoice / PO
-     */
     public function storeInvoice(Request $request)
     {
         $validated = $request->validate([
-            'invoice_number' => 'nullable|string',
+            'invoice_number' => 'nullable|string|max:64|unique:purchase_invoices,invoice_number',
             'supplier_id' => 'required|exists:suppliers,id',
-            'invoice_date' => 'required|date',
+            'invoice_date' => 'nullable|date',
             'due_date' => 'nullable|date',
-            'status' => 'nullable|in:Draft,Approved,Received,Paid',
-            'currency' => 'nullable|string',
-            'tax_percent' => 'nullable|numeric|min:0',
-            'notes' => 'nullable|string',
+            'status' => 'nullable|in:Draft,Approved',
+            'currency' => 'nullable|string|max:8',
+            'tax_percent' => 'nullable|numeric|min:0|max:100',
+            'notes' => 'nullable|string|max:1000',
             'items' => 'required|array|min:1',
             'items.*.item_id' => 'required|exists:items,id',
             'items.*.quantity' => 'required|numeric|min:0.01',
@@ -501,54 +606,79 @@ class PhaseOneApiController extends Controller
         ]);
 
         $supplier = DB::table('suppliers')->where('id', $validated['supplier_id'])->first();
-        $invoiceNum = !empty($validated['invoice_number']) ? trim($validated['invoice_number']) : 'INV-' . date('Y') . '-' . rand(1000, 9999);
+        if ($supplier->status === 'Suspended') {
+            return response()->json([
+                'error' => "Supplier '{$supplier->name}' is Suspended and cannot receive new Purchase Orders.",
+                'error_ar' => "المورد '{$supplier->name}' موقوف حالياً ولا يمكن إصدار أمر شراء له.",
+            ], 422);
+        }
+
+        $invoiceNum = !empty($validated['invoice_number'])
+            ? trim($validated['invoice_number'])
+            : 'INV-' . date('Y') . '-' . random_int(10000, 99999);
+        while (DB::table('purchase_invoices')->where('invoice_number', $invoiceNum)->exists()) {
+            $invoiceNum = 'INV-' . date('Y') . '-' . random_int(10000, 99999);
+        }
+
+        // Pre-fetch all master items in 1 query (Zero N+1)
+        $itemIds = collect($validated['items'])->pluck('item_id')->unique()->all();
+        $masterItems = DB::table('items')->whereIn('id', $itemIds)->get()->keyBy('id');
 
         $subtotal = 0;
         foreach ($validated['items'] as $it) {
-            $subtotal += ($it['quantity'] * $it['unit_price']);
+            $subtotal += ((float)$it['quantity'] * (float)$it['unit_price']);
         }
-        $taxPercent = isset($validated['tax_percent']) ? (float)$validated['tax_percent'] : 14.00;
+        $taxPercent = isset($validated['tax_percent']) ? (float)$validated['tax_percent'] : 0.00;
         $taxAmount = round(($subtotal * $taxPercent) / 100, 2);
         $totalAmount = round($subtotal + $taxAmount, 2);
+        $invoiceDate = !empty($validated['invoice_date']) ? $validated['invoice_date'] : now()->toDateString();
 
-        $invId = DB::table('purchase_invoices')->insertGetId([
-            'invoice_number' => $invoiceNum,
-            'supplier_id' => $supplier->id,
-            'supplier_name' => $supplier->name,
-            'invoice_date' => $validated['invoice_date'],
-            'due_date' => $validated['due_date'] ?? null,
-            'status' => $validated['status'] ?? 'Approved',
-            'subtotal' => $subtotal,
-            'tax_percent' => $taxPercent,
-            'tax_amount' => $taxAmount,
-            'total_amount' => $totalAmount,
-            'currency' => $validated['currency'] ?? '€',
-            'notes' => $validated['notes'] ?? null,
-            'created_at' => now(),
-            'updated_at' => now(),
-        ]);
-
-        foreach ($validated['items'] as $itemData) {
-            $masterItem = DB::table('items')->where('id', $itemData['item_id'])->first();
-            $lineTotal = round($itemData['quantity'] * $itemData['unit_price'], 2);
-
-            DB::table('purchase_invoice_items')->insert([
-                'purchase_invoice_id' => $invId,
-                'item_id' => $masterItem->id,
-                'item_code' => $masterItem->code,
-                'item_name' => $masterItem->name,
-                'unit' => $masterItem->unit,
-                'quantity' => $itemData['quantity'],
-                'unit_price' => $itemData['unit_price'],
-                'total_price' => $lineTotal,
-                'received_status' => false,
+        $invId = DB::transaction(function () use ($validated, $supplier, $invoiceNum, $subtotal, $taxPercent, $taxAmount, $totalAmount, $invoiceDate, $masterItems) {
+            $id = DB::table('purchase_invoices')->insertGetId([
+                'invoice_number' => $invoiceNum,
+                'supplier_id' => $supplier->id,
+                'supplier_name' => $supplier->name,
+                'invoice_date' => $invoiceDate,
+                'due_date' => $validated['due_date'] ?? null,
+                'status' => $validated['status'] ?? 'Approved',
+                'subtotal' => round($subtotal, 2),
+                'tax_percent' => $taxPercent,
+                'tax_amount' => $taxAmount,
+                'total_amount' => $totalAmount,
+                'currency' => $validated['currency'] ?? '€',
+                'notes' => $validated['notes'] ?? null,
                 'created_at' => now(),
                 'updated_at' => now(),
             ]);
-        }
+
+            $lineRows = [];
+            foreach ($validated['items'] as $itemData) {
+                $masterItem = $masterItems->get($itemData['item_id']);
+                $lineTotal = round((float)$itemData['quantity'] * (float)$itemData['unit_price'], 2);
+                $lineRows[] = [
+                    'purchase_invoice_id' => $id,
+                    'item_id' => $masterItem->id,
+                    'item_code' => $masterItem->code,
+                    'item_name' => $masterItem->name,
+                    'unit' => $masterItem->unit,
+                    'quantity' => $itemData['quantity'],
+                    'unit_price' => $itemData['unit_price'],
+                    'total_price' => $lineTotal,
+                    'received_status' => false,
+                    'created_at' => now(),
+                    'updated_at' => now(),
+                ];
+            }
+            DB::table('purchase_invoice_items')->insert($lineRows);
+
+            return $id;
+        });
 
         $created = DB::table('purchase_invoices')->where('id', $invId)->first();
         $created->items = DB::table('purchase_invoice_items')->where('purchase_invoice_id', $invId)->get();
+
+        AuditLogger::log($request, 'invoice.created', 'purchase_invoice', $invoiceNum, "Created PO/Invoice {$invoiceNum} for {$supplier->name} (€{$totalAmount})");
+        AuditLogger::clearDashboardCache();
 
         return response()->json([
             'success' => true,
@@ -557,18 +687,26 @@ class PhaseOneApiController extends Controller
         ], 201);
     }
 
-    /**
-     * Delete Invoice
-     */
-    public function deleteInvoice($id)
+    public function deleteInvoice(Request $request, $id)
     {
         $inv = DB::table('purchase_invoices')->where('id', $id)->first();
         if (!$inv) {
             return response()->json(['error' => 'Invoice not found'], 404);
         }
+        if (in_array($inv->status, ['Received', 'Paid'], true)) {
+            return response()->json([
+                'error' => "Cannot delete {$inv->status} invoice '{$inv->invoice_number}' because inventory lots are linked to it.",
+                'error_ar' => "لا يمكن حذف الفاتورة '{$inv->invoice_number}' بعد استلامها في المخزن.",
+            ], 422);
+        }
 
-        DB::table('purchase_invoice_items')->where('purchase_invoice_id', $id)->delete();
-        DB::table('purchase_invoices')->where('id', $id)->delete();
+        DB::transaction(function () use ($id) {
+            DB::table('purchase_invoice_items')->where('purchase_invoice_id', $id)->delete();
+            DB::table('purchase_invoices')->where('id', $id)->delete();
+        });
+
+        AuditLogger::log($request, 'invoice.deleted', 'purchase_invoice', $inv->invoice_number, "Deleted draft/approved invoice {$inv->invoice_number}");
+        AuditLogger::clearDashboardCache();
 
         return response()->json([
             'success' => true,
@@ -577,49 +715,268 @@ class PhaseOneApiController extends Controller
     }
 
     /**
-     * Receive Invoice Items directly into Warehouse Inventory Lots (Goods Receipt)
+     * Receive Invoice Items into Warehouse Quarantine Lots (Transactional + Idempotent)
      */
     public function receiveInvoice($id, Request $request)
     {
-        $inv = DB::table('purchase_invoices')->where('id', $id)->first();
-        if (!$inv) {
-            return response()->json(['error' => 'Invoice not found'], 404);
-        }
+        $performedBy = $this->actorName($request, 'Warehouse Receiving Specialist');
 
-        $items = DB::table('purchase_invoice_items')->where('purchase_invoice_id', $id)->get();
-        if ($items->isEmpty()) {
-            return response()->json(['error' => 'Invoice has no items to receive'], 422);
-        }
-
-        $createdLots = [];
-        $performedBy = $request->input('performed_by', 'Warehouse Receiving Specialist');
-
-        foreach ($items as $line) {
-            $masterItem = DB::table('items')->where('id', $line->item_id)->first();
-            $prefix = strtoupper(substr(preg_replace('/[^a-zA-Z]/', '', $masterItem->name ?? 'MAT'), 0, 3));
-            if (strlen($prefix) < 3) $prefix = 'MAT';
-            $lotNumber = $prefix . '-' . date('ymd') . '-' . rand(10, 99);
-
-            // Determine rack based on item type
-            $location = 'WH-RAW-A01';
-            if ($masterItem && $masterItem->type === 'packaging') {
-                $location = 'WH-PKG-B01';
-            } elseif ($masterItem && $masterItem->type === 'finished_good') {
-                $location = 'WH-FG-D01';
+        $result = DB::transaction(function () use ($id, $performedBy) {
+            $inv = DB::table('purchase_invoices')->where('id', $id)->lockForUpdate()->first();
+            if (!$inv) {
+                return ['status' => 404, 'body' => ['error' => 'Invoice not found']];
             }
 
+            if (in_array($inv->status, ['Received', 'Paid'], true)) {
+                return [
+                    'status' => 409,
+                    'body' => [
+                        'error' => "Invoice {$inv->invoice_number} has already been received into inventory.",
+                        'error_ar' => "تم استلام الفاتورة {$inv->invoice_number} في المخزن مسبقاً ولا يمكن تكرار الاستلام.",
+                    ],
+                ];
+            }
+
+            $lines = DB::table('purchase_invoice_items')
+                ->where('purchase_invoice_id', $id)
+                ->where('received_status', false)
+                ->get();
+
+            if ($lines->isEmpty()) {
+                return ['status' => 422, 'body' => ['error' => 'Invoice has no unreceived items.']];
+            }
+
+            // Pre-fetch master items in 1 query
+            $itemIds = $lines->pluck('item_id')->filter()->unique()->all();
+            $masterItems = $itemIds
+                ? DB::table('items')->whereIn('id', $itemIds)->get()->keyBy('id')
+                : collect();
+
+            $createdLots = [];
             $expiryDate = Carbon::now()->addYears(2)->toDateString();
 
+            foreach ($lines as $line) {
+                $masterItem = $masterItems->get($line->item_id);
+                if (!$masterItem) {
+                    continue;
+                }
+
+                $prefix = strtoupper(substr(preg_replace('/[^a-zA-Z]/', '', $masterItem->name ?? 'MAT'), 0, 3));
+                if (strlen($prefix) < 3) {
+                    $prefix = 'MAT';
+                }
+
+                do {
+                    $lotNumber = $prefix . '-' . date('ymd') . '-' . random_int(100, 999);
+                } while (DB::table('lots')->where('lot_number', $lotNumber)->exists());
+
+                $location = match ($masterItem->type) {
+                    'packaging' => 'WH-Q · Quarantine Pkg · Q02',
+                    'finished_good' => 'WH-Q · Quarantine FG · Q03',
+                    default => 'WH-Q · Quarantine Bay · Q01',
+                };
+
+                $lotId = DB::table('lots')->insertGetId([
+                    'lot_number' => $lotNumber,
+                    'item_id' => $line->item_id,
+                    'status' => 'Quarantine',
+                    'quantity' => $line->quantity,
+                    'unit' => $line->unit,
+                    'storage_location' => $location,
+                    'expiry_date' => $masterItem->type === 'packaging' ? null : $expiryDate,
+                    'supplier_name' => $inv->supplier_name,
+                    'source_document' => $inv->invoice_number,
+                    'created_at' => now(),
+                    'updated_at' => now(),
+                ]);
+
+                DB::table('inventory_ledger')->insert([
+                    'lot_id' => $lotId,
+                    'transaction_type' => 'receipt',
+                    'quantity_change' => $line->quantity,
+                    'running_balance' => $line->quantity,
+                    'source_document' => $inv->invoice_number,
+                    'user_name' => $performedBy,
+                    'notes' => "Goods receipt from {$inv->invoice_number} ({$inv->supplier_name}) -> Quarantine",
+                    'created_at' => now(),
+                ]);
+
+                DB::table('purchase_invoice_items')->where('id', $line->id)->update([
+                    'received_status' => true,
+                    'updated_at' => now(),
+                ]);
+
+                if ((float)$line->unit_price > 0) {
+                    DB::table('items')->where('id', $line->item_id)->update([
+                        'cost_per_unit' => $line->unit_price,
+                        'updated_at' => now(),
+                    ]);
+                }
+
+                $createdLots[] = [
+                    'lot_id' => $lotId,
+                    'lot_number' => $lotNumber,
+                    'item_name' => $line->item_name,
+                    'quantity' => $line->quantity,
+                    'unit' => $line->unit,
+                    'storage_location' => $location,
+                ];
+            }
+
+            DB::table('purchase_invoices')->where('id', $id)->update([
+                'status' => 'Received',
+                'updated_at' => now(),
+            ]);
+
+            return [
+                'status' => 200,
+                'invoice' => $inv,
+                'body' => [
+                    'success' => true,
+                    'message' => "Invoice {$inv->invoice_number} received into warehouse! " . count($createdLots) . " lot(s) placed in Quarantine.",
+                    'created_lots' => $createdLots,
+                    'invoice_status' => 'Received',
+                ],
+            ];
+        });
+
+        if ($result['status'] === 200) {
+            AuditLogger::log(
+                $request,
+                'invoice.received',
+                'purchase_invoice',
+                $result['invoice']->invoice_number,
+                "Received invoice {$result['invoice']->invoice_number} into Quarantine (" . count($result['body']['created_lots']) . " lots)",
+                null,
+                ['lots' => array_column($result['body']['created_lots'], 'lot_number')]
+            );
+            AuditLogger::clearDashboardCache();
+        }
+
+        return response()->json($result['body'], $result['status']);
+    }
+
+    /**
+     * Procurement & Materials Financial Valuation (Single Aggregate Query - Zero N+1)
+     */
+    public function getProcurementValuation()
+    {
+        $items = DB::table('items')
+            ->leftJoin('lots', 'items.id', '=', 'lots.item_id')
+            ->select(
+                'items.id',
+                'items.code',
+                'items.name',
+                'items.type',
+                'items.unit',
+                'items.cost_per_unit',
+                DB::raw('COALESCE(SUM(lots.quantity), 0) as stock_qty')
+            )
+            ->groupBy('items.id', 'items.code', 'items.name', 'items.type', 'items.unit', 'items.cost_per_unit')
+            ->orderBy('items.name')
+            ->get()
+            ->map(function ($it) {
+                $qty = (float)$it->stock_qty;
+                $cost = (float)$it->cost_per_unit;
+                $it->stock_qty = round($qty, 3);
+                $it->cost = $cost;
+                $it->valuation = round($qty * $cost, 2);
+                return $it;
+            });
+
+        return response()->json([
+            'total_valuation' => round((float)$items->sum('valuation'), 2),
+            'raw_materials_valuation' => round((float)$items->where('type', 'raw_material')->sum('valuation'), 2),
+            'packaging_valuation' => round((float)$items->where('type', 'packaging')->sum('valuation'), 2),
+            'finished_goods_valuation' => round((float)$items->where('type', 'finished_good')->sum('valuation'), 2),
+            'items' => $items,
+        ]);
+    }
+
+    /**
+     * Warehouse Analytics & Storage Zones (Single Aggregate Query)
+     */
+    public function getWarehouseStats()
+    {
+        $today = Carbon::today()->toDateString();
+        $in30 = Carbon::today()->addDays(30)->toDateString();
+        $in60 = Carbon::today()->addDays(60)->toDateString();
+
+        $s = DB::table('lots')->selectRaw("
+            COUNT(*) as totalLots,
+            SUM(CASE WHEN status = 'Quarantine' THEN 1 ELSE 0 END) as quarantineLots,
+            SUM(CASE WHEN status = 'Approved' THEN 1 ELSE 0 END) as approvedLots,
+            SUM(CASE WHEN status = 'Rejected' THEN 1 ELSE 0 END) as rejectedLots,
+            SUM(CASE WHEN expiry_date IS NOT NULL AND expiry_date <= ? AND expiry_date >= ? THEN 1 ELSE 0 END) as expiring30,
+            SUM(CASE WHEN expiry_date IS NOT NULL AND expiry_date <= ? THEN 1 ELSE 0 END) as expiring60,
+            SUM(CASE WHEN storage_location LIKE '%WH-A%' OR storage_location LIKE '%WH-RAW%' THEN 1 ELSE 0 END) as zoneA,
+            SUM(CASE WHEN storage_location LIKE '%WH-Q%' THEN 1 ELSE 0 END) as zoneQ,
+            SUM(CASE WHEN storage_location LIKE '%WH-P%' OR storage_location LIKE '%WH-PKG%' THEN 1 ELSE 0 END) as zoneP,
+            SUM(CASE WHEN storage_location LIKE '%WH-R%' THEN 1 ELSE 0 END) as zoneR
+        ", [$in30, $today, $in60])->first();
+
+        $zoneA = (int)$s->zoneA;
+        $zoneQ = (int)$s->zoneQ;
+        $zoneP = (int)$s->zoneP;
+        $zoneR = (int)$s->zoneR;
+
+        return response()->json([
+            'totalLots' => (int)$s->totalLots,
+            'quarantineLots' => (int)$s->quarantineLots,
+            'approvedLots' => (int)$s->approvedLots,
+            'rejectedLots' => (int)$s->rejectedLots,
+            'expiring30' => (int)$s->expiring30,
+            'expiring60' => (int)$s->expiring60,
+            'zones' => [
+                ['code' => 'WH-A', 'name' => 'Main Raw Materials Bay', 'count' => $zoneA, 'capacity' => 150, 'occupancy' => min(100, round(($zoneA / 150) * 100, 1)), 'status' => 'Active'],
+                ['code' => 'WH-Q', 'name' => 'Quarantine Isolation Bay', 'count' => $zoneQ, 'capacity' => 20, 'occupancy' => min(100, round(($zoneQ / 20) * 100, 1)), 'status' => 'Priority QC'],
+                ['code' => 'WH-P', 'name' => 'Primary Packaging Hall', 'count' => $zoneP, 'capacity' => 80, 'occupancy' => min(100, round(($zoneP / 80) * 100, 1)), 'status' => 'Normal'],
+                ['code' => 'WH-R', 'name' => 'Rejected Material Cage', 'count' => $zoneR, 'capacity' => 15, 'occupancy' => min(100, round(($zoneR / 15) * 100, 1)), 'status' => 'Locked GMP'],
+            ],
+        ]);
+    }
+
+    public function createGoodsReceipt(Request $request)
+    {
+        $validated = $request->validate([
+            'item_id' => 'required|exists:items,id',
+            'lot_number' => 'nullable|string|max:64|unique:lots,lot_number',
+            'quantity' => 'required|numeric|min:0.01',
+            'supplier_name' => 'nullable|string|max:255',
+            'source_document' => 'nullable|string|max:100',
+            'expiry_date' => 'nullable|date',
+            'storage_location' => 'nullable|string|max:120',
+        ]);
+
+        $item = DB::table('items')->where('id', $validated['item_id'])->first();
+        $prefix = strtoupper(substr(preg_replace('/[^a-zA-Z]/', '', $item->name), 0, 3));
+        if (strlen($prefix) < 3) {
+            $prefix = 'MAT';
+        }
+
+        $lotNumber = !empty($validated['lot_number']) ? trim($validated['lot_number']) : null;
+        if (!$lotNumber) {
+            do {
+                $lotNumber = $prefix . '-' . date('ymd') . '-' . random_int(100, 999);
+            } while (DB::table('lots')->where('lot_number', $lotNumber)->exists());
+        }
+
+        $supplierName = !empty($validated['supplier_name']) ? trim($validated['supplier_name']) : 'Direct Warehouse Receipt';
+        $sourceDoc = !empty($validated['source_document']) ? trim($validated['source_document']) : ('DIR-' . date('ymd') . '-' . random_int(100, 999));
+        $storageLoc = !empty($validated['storage_location']) ? trim($validated['storage_location']) : 'WH-Q · Quarantine Bay · Q01';
+        $actor = $this->actorName($request, 'Warehouse Operator');
+
+        DB::transaction(function () use ($validated, $item, $lotNumber, $supplierName, $sourceDoc, $storageLoc, $actor) {
             $lotId = DB::table('lots')->insertGetId([
                 'lot_number' => $lotNumber,
-                'item_id' => $line->item_id,
-                'status' => 'Quarantine', // ISO 22716 standard: all incoming goods enter quarantine
-                'quantity' => $line->quantity,
-                'unit' => $line->unit,
-                'storage_location' => $location,
-                'expiry_date' => $expiryDate,
-                'supplier_name' => $inv->supplier_name,
-                'source_document' => $inv->invoice_number,
+                'item_id' => $validated['item_id'],
+                'status' => 'Quarantine',
+                'quantity' => $validated['quantity'],
+                'unit' => $item->unit,
+                'storage_location' => $storageLoc,
+                'expiry_date' => $validated['expiry_date'] ?? null,
+                'supplier_name' => $supplierName,
+                'source_document' => $sourceDoc,
                 'created_at' => now(),
                 'updated_at' => now(),
             ]);
@@ -627,197 +984,62 @@ class PhaseOneApiController extends Controller
             DB::table('inventory_ledger')->insert([
                 'lot_id' => $lotId,
                 'transaction_type' => 'receipt',
-                'quantity_change' => $line->quantity,
-                'running_balance' => $line->quantity,
-                'source_document' => $inv->invoice_number,
-                'reason' => "Goods receipt from invoice {$inv->invoice_number} ({$inv->supplier_name})",
-                'performed_by' => $performedBy,
+                'quantity_change' => $validated['quantity'],
+                'running_balance' => $validated['quantity'],
+                'source_document' => $sourceDoc,
+                'user_name' => $actor,
+                'notes' => "Physical Goods Received under ISO 22716. Mandatory QUARANTINE hold. Supplier: {$supplierName}",
                 'created_at' => now(),
             ]);
+        });
 
-            DB::table('purchase_invoice_items')->where('id', $line->id)->update([
-                'received_status' => true,
-                'updated_at' => now(),
-            ]);
-
-            $createdLots[] = [
-                'lot_id' => $lotId,
-                'lot_number' => $lotNumber,
-                'item_name' => $line->item_name,
-                'quantity' => $line->quantity,
-                'unit' => $line->unit,
-                'storage_location' => $location,
-            ];
-        }
-
-        // Update invoice status to 'Received'
-        DB::table('purchase_invoices')->where('id', $id)->update([
-            'status' => 'Received',
-            'updated_at' => now(),
-        ]);
+        AuditLogger::log($request, 'lot.receipt', 'lot', $lotNumber, "Direct receipt of {$validated['quantity']} {$item->unit} into Quarantine");
+        AuditLogger::clearDashboardCache();
 
         return response()->json([
             'success' => true,
-            'message' => "Invoice {$inv->invoice_number} received into warehouse! " . count($createdLots) . " inventory lot(s) generated in Quarantine bay.",
-            'created_lots' => $createdLots,
-            'invoice_status' => 'Received',
-        ]);
-    }
-
-    /**
-     * Procurement & Materials Financial Valuation
-     */
-    public function getProcurementValuation()
-    {
-        $items = DB::table('items')
-            ->select('id', 'code', 'name', 'type', 'unit', 'cost_per_unit')
-            ->orderBy('name')
-            ->get()
-            ->map(function ($it) {
-                $qty = (float)DB::table('lots')->where('item_id', $it->id)->sum('quantity');
-                $cost = (float)$it->cost_per_unit;
-                $valuation = round($qty * $cost, 2);
-
-                $it->stock_qty = $qty;
-                $it->cost = $cost;
-                $it->valuation = $valuation;
-                return $it;
-            });
-
-        $totalValuation = $items->sum('valuation');
-        $rawMaterialsValuation = $items->where('type', 'raw_material')->sum('valuation');
-        $packagingValuation = $items->where('type', 'packaging')->sum('valuation');
-        $finishedGoodsValuation = $items->where('type', 'finished_good')->sum('valuation');
-
-        return response()->json([
-            'total_valuation' => (float)$totalValuation,
-            'raw_materials_valuation' => (float)$rawMaterialsValuation,
-            'packaging_valuation' => (float)$packagingValuation,
-            'finished_goods_valuation' => (float)$finishedGoodsValuation,
-            'items' => $items,
-        ]);
-    }
-
-    /**
-     * Warehouse Analytics & Storage Zones
-     */
-    public function getWarehouseStats()
-    {
-        $totalLots = DB::table('lots')->count();
-        $quarantineLots = DB::table('lots')->where('status', 'Quarantine')->count();
-        $approvedLots = DB::table('lots')->where('status', 'Approved')->count();
-        $rejectedLots = DB::table('lots')->where('status', 'Rejected')->count();
-
-        $expiring30 = DB::table('lots')
-            ->whereNotNull('expiry_date')
-            ->where('expiry_date', '<=', Carbon::now()->addDays(30))
-            ->where('expiry_date', '>=', Carbon::now())
-            ->count();
-
-        $expiring60 = DB::table('lots')
-            ->whereNotNull('expiry_date')
-            ->where('expiry_date', '<=', Carbon::now()->addDays(60))
-            ->count();
-
-        $zoneA = DB::table('lots')->where('storage_location', 'like', '%WH-A%')->count();
-        $zoneQ = DB::table('lots')->where('storage_location', 'like', '%WH-Q%')->count();
-        $zoneP = DB::table('lots')->where('storage_location', 'like', '%WH-P%')->count();
-        $zoneR = DB::table('lots')->where('storage_location', 'like', '%WH-R%')->count();
-
-        return response()->json([
-            'totalLots' => $totalLots,
-            'quarantineLots' => $quarantineLots,
-            'approvedLots' => $approvedLots,
-            'rejectedLots' => $rejectedLots,
-            'expiring30' => $expiring30,
-            'expiring60' => $expiring60,
-            'zones' => [
-                ['code' => 'WH-A', 'name' => 'Main Raw Materials Bay', 'count' => $zoneA, 'capacity' => 150, 'occupancy' => min(100, round(($zoneA / 150) * 100, 1)), 'status' => 'Active'],
-                ['code' => 'WH-Q', 'name' => 'Quarantine Isolation Bay', 'count' => $zoneQ, 'capacity' => 20, 'occupancy' => min(100, round(($zoneQ / 20) * 100, 1)), 'status' => 'Priority QC'],
-                ['code' => 'WH-P', 'name' => 'Primary Packaging Hall', 'count' => $zoneP, 'capacity' => 80, 'occupancy' => min(100, round(($zoneP / 80) * 100, 1)), 'status' => 'Normal'],
-                ['code' => 'WH-R', 'name' => 'Rejected Material Cage', 'count' => $zoneR, 'capacity' => 15, 'occupancy' => min(100, round(($zoneR / 15) * 100, 1)), 'status' => 'Locked GMP'],
-            ]
-        ]);
-    }
-
-    /**
-     * Create Goods Receipt (Incoming Material)
-     */
-    public function createGoodsReceipt(Request $request)
-    {
-        $validated = $request->validate([
-            'item_id' => 'required|exists:items,id',
-            'quantity' => 'required|numeric|min:0.01',
-            'supplier_name' => 'required|string',
-            'source_document' => 'required|string',
-            'expiry_date' => 'nullable|date',
-            'storage_location' => 'required|string',
-        ]);
-
-        $item = DB::table('items')->where('id', $validated['item_id'])->first();
-        $prefix = strtoupper(substr(preg_replace('/[^a-zA-Z]/', '', $item->name), 0, 3));
-        if (strlen($prefix) < 3) $prefix = 'MAT';
-        $lotNumber = $prefix . '-' . date('ymd') . '-' . rand(10, 99);
-
-        $lotId = DB::table('lots')->insertGetId([
-            'lot_number' => $lotNumber,
-            'item_id' => $validated['item_id'],
-            'status' => 'Quarantine', // Mandatory GMP quarantine
-            'quantity' => $validated['quantity'],
-            'unit' => $item->unit,
-            'storage_location' => $validated['storage_location'],
-            'expiry_date' => $validated['expiry_date'] ?? null,
-            'supplier_name' => $validated['supplier_name'],
-            'source_document' => $validated['source_document'],
-            'created_at' => now(),
-            'updated_at' => now(),
-        ]);
-
-        DB::table('inventory_ledger')->insert([
-            'lot_id' => $lotId,
-            'transaction_type' => 'receipt',
-            'quantity_change' => $validated['quantity'],
-            'running_balance' => $validated['quantity'],
-            'source_document' => $validated['source_document'],
-            'user_name' => 'Giulia Romano (Warehouse Lead)',
-            'notes' => "Physical Goods Received under ISO 22716. Automatic QUARANTINE hold placed. Supplier: {$validated['supplier_name']}",
-            'created_at' => now(),
-        ]);
-
-        return response()->json([
-            'success' => true,
-            'message' => "Goods receipt processed successfully. Lot {$lotNumber} generated in Quarantine.",
+            'message' => "Goods receipt processed. Lot {$lotNumber} placed in Quarantine.",
             'lot_number' => $lotNumber,
         ], 201);
     }
 
-    /**
-     * Update Lot Storage Location
-     */
     public function updateLotLocation(Request $request, $id)
     {
-        $newLocation = $request->input('storage_location');
-        $lot = DB::table('lots')->where('id', $id)->first();
+        $validated = $request->validate([
+            'storage_location' => 'required|string|max:120',
+        ]);
+
+        $newLocation = trim($validated['storage_location']);
+        $actor = $this->actorName($request, 'Warehouse Operator');
+
+        $lot = DB::transaction(function () use ($id, $newLocation, $actor) {
+            $row = DB::table('lots')->where('id', $id)->lockForUpdate()->first();
+            if (!$row) {
+                return null;
+            }
+            $oldLocation = $row->storage_location;
+            DB::table('lots')->where('id', $id)->update([
+                'storage_location' => $newLocation,
+                'updated_at' => now(),
+            ]);
+            DB::table('inventory_ledger')->insert([
+                'lot_id' => $row->id,
+                'transaction_type' => 'internal_transfer',
+                'quantity_change' => 0,
+                'running_balance' => $row->quantity,
+                'source_document' => 'LOC-MOVE-' . date('ymd'),
+                'user_name' => $actor,
+                'notes' => "Location moved from [{$oldLocation}] to [{$newLocation}]",
+                'created_at' => now(),
+            ]);
+            return $row;
+        });
+
         if (!$lot) {
             return response()->json(['error' => 'Lot not found'], 404);
         }
 
-        $oldLocation = $lot->storage_location;
-        DB::table('lots')->where('id', $id)->update([
-            'storage_location' => $newLocation,
-            'updated_at' => now(),
-        ]);
-
-        DB::table('inventory_ledger')->insert([
-            'lot_id' => $lot->id,
-            'transaction_type' => 'internal_transfer',
-            'quantity_change' => 0,
-            'running_balance' => $lot->quantity,
-            'source_document' => 'LOC-MOVE-' . date('ymd'),
-            'user_name' => 'Giulia Romano',
-            'notes' => "Location changed from [{$oldLocation}] to [{$newLocation}]",
-            'created_at' => now(),
-        ]);
+        AuditLogger::log($request, 'lot.moved', 'lot', $lot->lot_number, "Moved {$lot->lot_number} to {$newLocation}", ['location' => $lot->storage_location], ['location' => $newLocation]);
 
         return response()->json([
             'success' => true,
@@ -826,96 +1048,171 @@ class PhaseOneApiController extends Controller
     }
 
     /**
-     * Update Lot Details, Quantity / Weight, Location, Status
+     * Update Lot Quantity / Status (Enforces QC/QA Segregation for Status Changes + Immutable Ledger)
      */
     public function updateLot(Request $request, $id)
     {
-        $lot = DB::table('lots')->where('id', $id)->first();
-        if (!$lot) {
-            return response()->json(['error' => 'Lot not found'], 404);
-        }
-
         $validated = $request->validate([
             'quantity' => 'required|numeric|min:0',
-            'storage_location' => 'nullable|string',
+            'storage_location' => 'nullable|string|max:120',
             'expiry_date' => 'nullable|date',
             'status' => 'nullable|in:Quarantine,Approved,Rejected',
-            'supplier_name' => 'nullable|string',
-            'source_document' => 'nullable|string',
-            'reason' => 'nullable|string',
+            'supplier_name' => 'nullable|string|max:255',
+            'source_document' => 'nullable|string|max:100',
+            'reason' => 'nullable|string|max:500',
         ]);
 
-        $oldQty = (float)$lot->quantity;
-        $newQty = (float)$validated['quantity'];
-        $qtyDiff = round($newQty - $oldQty, 3);
-        $reason = !empty($validated['reason']) ? $validated['reason'] : 'Manual stock / weight adjustment';
+        $actor = $this->actorName($request);
+        $user = $request->user();
 
-        $updateData = [
-            'quantity' => $newQty,
-            'updated_at' => now(),
-        ];
-        if (isset($validated['storage_location'])) {
-            $updateData['storage_location'] = $validated['storage_location'];
-        }
-        if (array_key_exists('expiry_date', $validated)) {
-            $updateData['expiry_date'] = $validated['expiry_date'];
-        }
-        if (isset($validated['status'])) {
-            $updateData['status'] = $validated['status'];
-        }
-        if (isset($validated['supplier_name'])) {
-            $updateData['supplier_name'] = $validated['supplier_name'];
-        }
-        if (isset($validated['source_document'])) {
-            $updateData['source_document'] = $validated['source_document'];
+        $res = DB::transaction(function () use ($id, $validated, $actor, $user) {
+            $lot = DB::table('lots')->where('id', $id)->lockForUpdate()->first();
+            if (!$lot) {
+                return ['status' => 404, 'body' => ['error' => 'Lot not found']];
+            }
+
+            $newStatus = $validated['status'] ?? $lot->status;
+            $statusChanged = $newStatus !== $lot->status;
+
+            // GMP Segregation of Duties: Only QC Lab Analyst, QA Manager, or Admin can change quality status
+            if ($statusChanged && $user && !$user->hasAnyRole(['Admin', 'QC Lab Analyst', 'QA Manager'])) {
+                return [
+                    'status' => 403,
+                    'body' => [
+                        'error' => "Only QC Lab Analyst, QA Manager, or Admin can change lot disposition ({$lot->status} -> {$newStatus}).",
+                        'error_ar' => "غير مصرح: اعتماد أو رفض اللوتات يتم فقط عبر مختبر الجودة (QC) أو ضمان الجودة (QA).",
+                    ],
+                ];
+            }
+
+            // Prevent silently reversing a Rejected lot back to Approved unless QA Manager / Admin with explicit reason
+            if ($lot->status === 'Rejected' && $newStatus === 'Approved' && $user && !$user->hasAnyRole(['Admin', 'QA Manager'])) {
+                return [
+                    'status' => 403,
+                    'body' => [
+                        'error' => 'Re-releasing a Rejected lot requires QA Manager authority.',
+                        'error_ar' => 'إعادة اعتماد لوت مرفوض تتطلب صلاحية مدير ضمان الجودة (QA Manager).',
+                    ],
+                ];
+            }
+
+            $oldQty = (float)$lot->quantity;
+            $newQty = (float)$validated['quantity'];
+            $qtyDiff = round($newQty - $oldQty, 3);
+            $reason = !empty($validated['reason']) ? trim($validated['reason']) : 'Controlled inventory update';
+
+            $updateData = [
+                'quantity' => $newQty,
+                'status' => $newStatus,
+                'updated_at' => now(),
+            ];
+            if (isset($validated['storage_location'])) {
+                $updateData['storage_location'] = trim($validated['storage_location']);
+            } elseif ($statusChanged && $newStatus === 'Approved' && str_contains($lot->storage_location, 'WH-Q')) {
+                $updateData['storage_location'] = 'WH-A · Released Bay';
+            } elseif ($statusChanged && $newStatus === 'Rejected') {
+                $updateData['storage_location'] = 'WH-R · Isolation Cage';
+            }
+
+            if (array_key_exists('expiry_date', $validated)) {
+                $updateData['expiry_date'] = $validated['expiry_date'];
+            }
+            if (isset($validated['supplier_name'])) {
+                $updateData['supplier_name'] = $validated['supplier_name'];
+            }
+            if (isset($validated['source_document'])) {
+                $updateData['source_document'] = $validated['source_document'];
+            }
+
+            DB::table('lots')->where('id', $id)->update($updateData);
+
+            if ($statusChanged) {
+                $txType = $newStatus === 'Approved' ? 'qc_release' : ($newStatus === 'Rejected' ? 'qc_reject' : 'status_change');
+                DB::table('inventory_ledger')->insert([
+                    'lot_id' => $lot->id,
+                    'transaction_type' => $txType,
+                    'quantity_change' => 0,
+                    'running_balance' => $newQty,
+                    'source_document' => 'QC-GATE-' . date('ymd'),
+                    'user_name' => $actor,
+                    'notes' => "Disposition changed: {$lot->status} -> {$newStatus}. Reason: {$reason}",
+                    'created_at' => now(),
+                ]);
+            }
+
+            if (abs($qtyDiff) > 0.0001) {
+                $sign = $qtyDiff >= 0 ? '+' : '';
+                DB::table('inventory_ledger')->insert([
+                    'lot_id' => $lot->id,
+                    'transaction_type' => 'stock_adjustment',
+                    'quantity_change' => $qtyDiff,
+                    'running_balance' => $newQty,
+                    'source_document' => 'ADJ-' . date('ymd') . '-' . random_int(100, 999),
+                    'user_name' => $actor,
+                    'notes' => "Stock adjustment ({$sign}{$qtyDiff} {$lot->unit}). Reason: {$reason}",
+                    'created_at' => now(),
+                ]);
+            }
+
+            return [
+                'status' => 200,
+                'lot' => $lot,
+                'newStatus' => $newStatus,
+                'newQty' => $newQty,
+                'body' => [
+                    'success' => true,
+                    'message' => "Lot {$lot->lot_number} updated ({$newStatus}, {$newQty} {$lot->unit}).",
+                ],
+            ];
+        });
+
+        if ($res['status'] === 200) {
+            AuditLogger::log(
+                $request,
+                'lot.updated',
+                'lot',
+                $res['lot']->lot_number,
+                "Updated lot {$res['lot']->lot_number}: status {$res['lot']->status} -> {$res['newStatus']}, qty {$res['lot']->quantity} -> {$res['newQty']}",
+                ['status' => $res['lot']->status, 'quantity' => $res['lot']->quantity],
+                ['status' => $res['newStatus'], 'quantity' => $res['newQty']]
+            );
+            AuditLogger::clearDashboardCache();
         }
 
-        DB::table('lots')->where('id', $id)->update($updateData);
-
-        // Record adjustment in the immutable ledger
-        if (abs($qtyDiff) > 0.0001 || !empty($validated['reason'])) {
-            $sign = $qtyDiff >= 0 ? '+' : '';
-            DB::table('inventory_ledger')->insert([
-                'lot_id' => $lot->id,
-                'transaction_type' => 'stock_adjustment',
-                'quantity_change' => $qtyDiff,
-                'running_balance' => $newQty,
-                'source_document' => 'ADJ-' . date('ymd') . '-' . rand(100, 999),
-                'user_name' => 'Inventory Controller',
-                'notes' => "Stock / Weight adjustment ({$sign}{$qtyDiff} {$lot->unit}). Reason: {$reason}",
-                'created_at' => now(),
-            ]);
-        }
-
-        return response()->json([
-            'success' => true,
-            'message' => "Lot {$lot->lot_number} updated successfully. Quantity set to {$newQty} {$lot->unit}.",
-        ]);
+        return response()->json($res['body'], $res['status']);
     }
 
     /**
-     * Delete Lot Completely (Hard Delete with Ledger Cleanup)
+     * GMP Immutable Ledger Protection: Lots with transaction history cannot be hard deleted
      */
-    public function deleteLot($id)
+    public function deleteLot(Request $request, $id)
     {
         $lot = DB::table('lots')->where('id', $id)->first();
         if (!$lot) {
             return response()->json(['error' => 'Lot not found'], 404);
         }
 
-        $lotNumber = $lot->lot_number;
-        DB::table('inventory_ledger')->where('lot_id', $id)->delete();
+        $hasHistory = DB::table('inventory_ledger')->where('lot_id', $id)->exists()
+            || DB::table('batch_dispense_steps')->where('scanned_lot_number', $lot->lot_number)->exists()
+            || DB::table('sales_orders')->where('lot_number', 'like', "%{$lot->lot_number}%")->exists();
+
+        if ($hasHistory) {
+            return response()->json([
+                'error' => "ISO 22716 GMP Compliance: Lot {$lot->lot_number} has an immutable ledger/batch history and cannot be deleted. Set status to Rejected or adjust balance to 0 instead.",
+                'error_ar' => "امتثال GMP (ISO 22716): لا يمكن حذف اللوت {$lot->lot_number} لوجود سجل حركات موثق. استخدم حالة (مرفوض) أو تسوية الرصيد.",
+            ], 422);
+        }
+
         DB::table('lots')->where('id', $id)->delete();
+        AuditLogger::log($request, 'lot.deleted', 'lot', $lot->lot_number, "Deleted unused lot {$lot->lot_number}");
+        AuditLogger::clearDashboardCache();
 
         return response()->json([
             'success' => true,
-            'message' => "Lot {$lotNumber} permanently deleted from inventory.",
+            'message' => "Lot {$lot->lot_number} deleted.",
         ]);
     }
 
-    /**
-     * Get All Lots with Item Details
-     */
     public function getLots(Request $request)
     {
         $status = $request->query('status');
@@ -923,6 +1220,7 @@ class PhaseOneApiController extends Controller
             ->join('items', 'lots.item_id', '=', 'items.id')
             ->select(
                 'lots.id',
+                'lots.item_id',
                 'items.code',
                 'items.name',
                 'items.type',
@@ -935,26 +1233,31 @@ class PhaseOneApiController extends Controller
                 'lots.supplier_name as supplier',
                 'lots.source_document as sourceDocument'
             )
-            ->orderBy('lots.created_at', 'desc');
+            ->orderByDesc('lots.created_at')
+            ->orderByDesc('lots.id');
 
-        if ($status && in_array($status, ['Quarantine', 'Approved', 'Rejected'])) {
+        if ($status && in_array($status, ['Quarantine', 'Approved', 'Rejected'], true)) {
             $query->where('lots.status', $status);
         }
 
-        $lots = $query->get()->map(function ($lot) {
+        $today = Carbon::today();
+        $lots = $query->get()->map(function ($lot) use ($today) {
             $fefo = '';
+            $isExpired = false;
             if ($lot->expiry_date) {
-                $expiry = Carbon::parse($lot->expiry_date);
-                $days = Carbon::now()->diffInDays($expiry, false);
-                if ($days > 0 && $days <= 90) {
+                $expiry = Carbon::parse($lot->expiry_date)->startOfDay();
+                $days = $today->diffInDays($expiry, false);
+                if ($days <= 0) {
+                    $fefo = 'EXPIRED';
+                    $isExpired = true;
+                } elseif ($days <= 90) {
                     $fefo = "{$days}d";
-                } elseif ($days <= 0) {
-                    $fefo = "EXPIRED";
                 }
             }
 
             return [
                 'id' => $lot->id,
+                'item_id' => $lot->item_id,
                 'code' => $lot->code,
                 'name' => $lot->name,
                 'type' => $lot->type,
@@ -963,21 +1266,19 @@ class PhaseOneApiController extends Controller
                 'raw_expiry' => $lot->expiry_date,
                 'location' => $lot->location,
                 'status' => $lot->status,
-                'qty' => number_format($lot->qty, 2),
+                'qty' => number_format((float)$lot->qty, 2),
                 'raw_qty' => (float)$lot->qty,
                 'unit' => $lot->unit,
                 'supplier' => $lot->supplier,
                 'sourceDocument' => $lot->sourceDocument,
                 'fefo' => $fefo,
+                'is_expired' => $isExpired,
             ];
         });
 
         return response()->json($lots);
     }
 
-    /**
-     * Lot Ledger
-     */
     public function getLotLedger($lotNumber)
     {
         $lot = DB::table('lots')->where('lot_number', $lotNumber)->first();
@@ -987,12 +1288,16 @@ class PhaseOneApiController extends Controller
 
         $ledger = DB::table('inventory_ledger')
             ->where('lot_id', $lot->id)
-            ->orderBy('created_at', 'desc')
+            ->orderByDesc('created_at')
+            ->orderByDesc('id')
             ->get()
             ->map(function ($entry) {
                 return [
                     'date' => Carbon::parse($entry->created_at)->format('d M · H:i'),
                     'action' => ucwords(str_replace('_', ' ', $entry->transaction_type)),
+                    'transaction_type' => $entry->transaction_type,
+                    'quantity_change' => (float)$entry->quantity_change,
+                    'running_balance' => (float)$entry->running_balance,
                     'detail' => $entry->notes,
                     'user' => $entry->user_name,
                     'document' => $entry->source_document,
@@ -1006,7 +1311,82 @@ class PhaseOneApiController extends Controller
     }
 
     /**
-     * Formulation Studio (Single or All)
+     * Batch Pre-fetch Lot Stock & FEFO Map for a set of Item IDs (Zero N+1 helper)
+     */
+    private function fetchStockMapsForItems(array $itemIds, array $itemCodes = []): array
+    {
+        if (empty($itemIds)) {
+            return ['approved' => [], 'quarantine' => [], 'bestLots' => [], 'reserved' => []];
+        }
+
+        $today = Carbon::today()->toDateString();
+
+        // 1. Approved (non-expired) & Quarantine sums grouped by item_id
+        $sums = DB::table('lots')
+            ->whereIn('item_id', $itemIds)
+            ->selectRaw("
+                item_id,
+                COALESCE(SUM(CASE WHEN status = 'Approved' AND (expiry_date IS NULL OR expiry_date >= ?) THEN quantity ELSE 0 END), 0) as approved_qty,
+                COALESCE(SUM(CASE WHEN status = 'Quarantine' THEN quantity ELSE 0 END), 0) as quarantine_qty
+            ", [$today])
+            ->groupBy('item_id')
+            ->get()
+            ->keyBy('item_id');
+
+        $approved = [];
+        $quarantine = [];
+        foreach ($sums as $itemId => $row) {
+            $approved[$itemId] = (float)$row->approved_qty;
+            $quarantine[$itemId] = (float)$row->quarantine_qty;
+        }
+
+        // 2. FEFO non-expired Approved lots ordered by expiry_date ASC (NULLs last)
+        $fefoLots = DB::table('lots')
+            ->whereIn('item_id', $itemIds)
+            ->where('status', 'Approved')
+            ->where('quantity', '>', 0)
+            ->where(function ($q) use ($today) {
+                $q->whereNull('expiry_date')->orWhere('expiry_date', '>=', $today);
+            })
+            ->orderByRaw('CASE WHEN expiry_date IS NULL THEN 1 ELSE 0 END ASC')
+            ->orderBy('expiry_date', 'asc')
+            ->orderBy('id', 'asc')
+            ->get();
+
+        $bestLots = [];
+        foreach ($fefoLots as $lot) {
+            if (!isset($bestLots[$lot->item_id])) {
+                $bestLots[$lot->item_id] = $lot;
+            }
+        }
+
+        // 3. Reserved unsigned weights across Scheduled/Running batches
+        $reserved = [];
+        if (!empty($itemCodes)) {
+            $resRows = DB::table('batch_dispense_steps')
+                ->join('production_batches', 'batch_dispense_steps.batch_id', '=', 'production_batches.id')
+                ->whereIn('production_batches.status', ['Scheduled', 'Running'])
+                ->whereIn('batch_dispense_steps.item_code', $itemCodes)
+                ->where('batch_dispense_steps.is_signed', false)
+                ->selectRaw('batch_dispense_steps.item_code, COALESCE(SUM(batch_dispense_steps.target_weight), 0) as reserved_qty')
+                ->groupBy('batch_dispense_steps.item_code')
+                ->get();
+
+            foreach ($resRows as $r) {
+                $reserved[$r->item_code] = (float)$r->reserved_qty;
+            }
+        }
+
+        return [
+            'approved' => $approved,
+            'quarantine' => $quarantine,
+            'bestLots' => $bestLots,
+            'reserved' => $reserved,
+        ];
+    }
+
+    /**
+     * Formulation Studio (Zero N+1)
      */
     public function getFormulation($code = null)
     {
@@ -1014,23 +1394,19 @@ class PhaseOneApiController extends Controller
             $code = 'FRM-SC-0042';
         }
 
-        $formulation = DB::table('formulations')->where('code', $code)->first();
-        if (!$formulation) {
-            $formulation = DB::table('formulations')->first();
-        }
+        $formulation = DB::table('formulations')->where('code', $code)->first()
+            ?? DB::table('formulations')->orderBy('id')->first();
 
         if (!$formulation) {
             return response()->json(['error' => 'No formulations found'], 404);
         }
 
-        // Fetch all formulations for selector list
         $allFormulations = DB::table('formulations')
-            ->select('id', 'code', 'product_name', 'category', 'version', 'status', 'target_batch_size', 'author_name')
+            ->select('id', 'code', 'product_name', 'category', 'version', 'status', 'target_batch_size', 'standard_units', 'unit_weight_grams', 'author_name')
             ->orderBy('code')
             ->get();
 
-        // Fetch lines joined with items
-        $lines = DB::table('formulation_lines')
+        $rawLines = DB::table('formulation_lines')
             ->join('items', 'formulation_lines.item_id', '=', 'items.id')
             ->where('formulation_id', $formulation->id)
             ->select(
@@ -1053,85 +1429,81 @@ class PhaseOneApiController extends Controller
             )
             ->orderBy('formulation_lines.phase')
             ->orderBy('formulation_lines.id')
-            ->get()
-            ->map(function ($line) {
-                // Check stock availability in warehouse
-                $approvedStock = DB::table('lots')
-                    ->where('item_id', $line->item_id)
-                    ->where('status', 'Approved')
-                    ->sum('quantity');
+            ->get();
 
-                $quarantineStock = DB::table('lots')
-                    ->where('item_id', $line->item_id)
-                    ->where('status', 'Quarantine')
-                    ->sum('quantity');
+        $itemIds = $rawLines->pluck('item_id')->unique()->all();
+        $stockMaps = $this->fetchStockMapsForItems($itemIds);
 
-                $bestLot = DB::table('lots')
-                    ->where('item_id', $line->item_id)
-                    ->where('status', 'Approved')
-                    ->orderBy('expiry_date', 'asc')
-                    ->first();
+        $lines = $rawLines->map(function ($line) use ($stockMaps) {
+            $approvedStock = $stockMaps['approved'][$line->item_id] ?? 0.0;
+            $quarantineStock = $stockMaps['quarantine'][$line->item_id] ?? 0.0;
+            $bestLot = $stockMaps['bestLots'][$line->item_id] ?? null;
 
-                $scaleQty = (float)$line->scale_qty;
-                $costPerKg = (float)$line->cost_per_unit;
-                $lineCost = round($scaleQty * $costPerKg, 2);
+            $scaleQty = (float)$line->scale_qty;
+            $costPerKg = (float)$line->cost_per_unit;
+            $lineCost = round($scaleQty * $costPerKg, 2);
 
-                $stockStatus = 'Sufficient';
-                if ($approvedStock < $scaleQty) {
-                    $stockStatus = $approvedStock > 0 ? 'Low Stock' : 'Out of Stock';
-                }
+            $stockStatus = 'Sufficient';
+            if ($approvedStock < $scaleQty) {
+                $stockStatus = $approvedStock > 0 ? 'Low Stock' : 'Out of Stock';
+            }
 
-                return [
-                    'line_id' => $line->line_id,
-                    'phase' => $line->phase,
-                    'item_id' => $line->item_id,
-                    'item_code' => $line->item_code,
-                    'item_name' => $line->item_name,
-                    'inci' => $line->inci ?: $line->item_name,
-                    'tech' => $line->tech ?: $line->item_name,
-                    'cas_number' => $line->cas_number ?: 'N/A',
-                    'allergens' => $line->allergens ?: 'None',
-                    'function' => $line->function,
-                    'percentage' => (float)$line->percentage,
-                    'scale_qty' => $scaleQty,
-                    'target_temp' => $line->target_temp ?: ($line->phase === 'A' || $line->phase === 'B' ? '75°C' : '< 38°C'),
-                    'notes' => $line->notes ?: '',
-                    'cost_per_unit' => $costPerKg,
-                    'line_cost' => $lineCost,
-                    'unit' => $line->unit,
-                    'stock' => [
-                        'approved' => round((float)$approvedStock, 2),
-                        'quarantine' => round((float)$quarantineStock, 2),
-                        'status' => $stockStatus,
-                        'lot_number' => $bestLot ? $bestLot->lot_number : 'None Approved',
-                        'location' => $bestLot ? $bestLot->storage_location : 'N/A',
-                        'expiry' => $bestLot && $bestLot->expiry_date ? Carbon::parse($bestLot->expiry_date)->format('d M Y') : 'N/A',
-                    ]
-                ];
-            });
+            return [
+                'line_id' => $line->line_id,
+                'phase' => $line->phase,
+                'item_id' => $line->item_id,
+                'item_code' => $line->item_code,
+                'item_name' => $line->item_name,
+                'inci' => $line->inci ?: $line->item_name,
+                'tech' => $line->tech ?: $line->item_name,
+                'cas_number' => $line->cas_number ?: 'N/A',
+                'allergens' => $line->allergens ?: 'None',
+                'function' => $line->function,
+                'percentage' => (float)$line->percentage,
+                'scale_qty' => $scaleQty,
+                'target_temp' => $line->target_temp ?: ($line->phase === 'A' || $line->phase === 'B' ? '75°C' : '< 38°C'),
+                'notes' => $line->notes ?: '',
+                'cost_per_unit' => $costPerKg,
+                'line_cost' => $lineCost,
+                'unit' => $line->unit,
+                'stock' => [
+                    'approved' => round($approvedStock, 2),
+                    'quarantine' => round($quarantineStock, 2),
+                    'status' => $stockStatus,
+                    'lot_number' => $bestLot ? $bestLot->lot_number : 'None Approved',
+                    'location' => $bestLot ? $bestLot->storage_location : 'N/A',
+                    'expiry' => $bestLot && $bestLot->expiry_date ? Carbon::parse($bestLot->expiry_date)->format('d M Y') : 'N/A',
+                ],
+            ];
+        });
 
-        // Compute total batch cost & batch stats
         $totalBatchCost = $lines->sum('line_cost');
         $totalPercentage = $lines->sum('percentage');
         $targetBatchSize = (float)$formulation->target_batch_size;
         $costPerKg = $targetBatchSize > 0 ? round($totalBatchCost / $targetBatchSize, 2) : 0;
-        $unitCost50ml = round(($costPerKg * 0.05) + 0.65, 2); // 50ml + primary packaging jar
+        $unitCost50ml = round(($costPerKg * 0.05) + 0.65, 2);
 
-        // Method instructions
-        $instructions = json_decode($formulation->method_instructions, true) ?? [];
-
-        // Approvals
+        $rawInstructions = json_decode($formulation->method_instructions, true) ?? [];
+        $instructions = array_values(array_map(function ($item) {
+            if (is_array($item)) {
+                $phase = $item['phase'] ?? '';
+                $temp = $item['temp'] ?? '';
+                $text = $item['text'] ?? '';
+                $prefix = $phase !== '' ? "[{$phase}]" : '';
+                $tempPart = $temp !== '' ? " ({$temp})" : '';
+                return trim("{$prefix}{$tempPart} {$text}");
+            }
+            return (string)$item;
+        }, is_array($rawInstructions) ? $rawInstructions : []));
         $approvals = DB::table('formulation_approvals')
             ->where('formulation_id', $formulation->id)
             ->get()
-            ->map(function ($app) {
-                return [
-                    'role' => $app->role_title,
-                    'name' => $app->approver_name,
-                    'initials' => $app->initials,
-                    'signedAt' => Carbon::parse($app->signed_at)->format('d M · H:i'),
-                ];
-            });
+            ->map(fn($app) => [
+                'role' => $app->role_title,
+                'name' => $app->approver_name,
+                'initials' => $app->initials,
+                'signedAt' => Carbon::parse($app->signed_at)->format('d M · H:i'),
+            ]);
 
         return response()->json([
             'id' => $formulation->id,
@@ -1141,11 +1513,14 @@ class PhaseOneApiController extends Controller
             'version' => $formulation->version,
             'status' => $formulation->status,
             'targetBatchSize' => $targetBatchSize,
+            'standardUnits' => $formulation->standard_units ? (int)$formulation->standard_units : null,
+            'unitWeightGrams' => $formulation->unit_weight_grams ? (float)$formulation->unit_weight_grams : null,
             'author' => $formulation->author_name,
             'effectiveDate' => $formulation->effective_date ? Carbon::parse($formulation->effective_date)->format('d M Y') : 'N/A',
             'phSpec' => $formulation->ph_spec ?? '5.50 - 6.50',
             'viscositySpec' => $formulation->viscosity_spec ?? '18,000 - 24,000 cP',
             'densitySpec' => $formulation->density_spec ?? '0.98 - 1.02 g/ml',
+            'qcSpecs' => !empty($formulation->qc_specs) ? (json_decode($formulation->qc_specs, true) ?? []) : [],
             'instructions' => $instructions,
             'lines' => $lines,
             'totalPercentage' => round($totalPercentage, 3),
@@ -1157,126 +1532,279 @@ class PhaseOneApiController extends Controller
         ]);
     }
 
-    /**
-     * Create & Save a Brand New Formulation with its Ingredients (BOM)
-     */
     public function storeFormulation(Request $request)
     {
-        $code = $request->input('code');
-        if (!$code) {
-            $code = 'FRM-SK-' . str_pad(rand(100, 999), 4, '0', STR_PAD_LEFT);
-        }
-
-        if (DB::table('formulations')->where('code', $code)->exists()) {
-            $code .= '-' . rand(10, 99);
-        }
-
-        $productName = $request->input('product_name', 'Custom Cosmetic Formulation');
-        $category = $request->input('category', 'Skincare');
-        $version = $request->input('version', 'v1.0');
-        $targetBatchSize = (float)$request->input('target_batch_size', 1000.0);
-        $author = $request->input('author_name', 'Marco Conti (Admin)');
-        $phSpec = $request->input('ph_spec', '5.50 - 6.50');
-        $viscositySpec = $request->input('viscosity_spec', '18,000 - 24,000 cP');
-        $densitySpec = $request->input('density_spec', '0.98 - 1.02 g/ml');
-
-        $instructions = [
-            "1. Charge Phase A ingredients into main reactor. Heat to 75°C under propeller agitation (450 RPM).",
-            "2. In secondary vessel, combine Phase B oils and emulsifiers. Heat to 78°C until completely homogeneous.",
-            "3. Transfer Phase B into Phase A under high-shear homogenizer (3200 RPM) for 12 minutes to form stable emulsion.",
-            "4. Cool batch slowly to 35°C under sweep agitation (30 RPM).",
-            "5. Add Phase C heat-sensitive actives, preservatives and fragrance. Homogenize 3 minutes. Sample for QC release."
-        ];
-
-        $formulationId = DB::table('formulations')->insertGetId([
-            'code' => $code,
-            'product_name' => $productName,
-            'category' => $category,
-            'version' => $version,
-            'status' => 'Approved',
-            'target_batch_size' => $targetBatchSize,
-            'author_name' => $author,
-            'effective_date' => now()->toDateString(),
-            'ph_spec' => $phSpec,
-            'viscosity_spec' => $viscositySpec,
-            'density_spec' => $densitySpec,
-            'method_instructions' => json_encode($instructions),
-            'created_at' => now(),
-            'updated_at' => now(),
+        $validated = $request->validate([
+            'code' => 'nullable|string|max:64|unique:formulations,code',
+            'product_name' => 'required|string|max:255',
+            'category' => 'nullable|string|max:100',
+            'version' => 'nullable|string|max:32',
+            'target_batch_size' => 'required|numeric|min:0.1',
+            'standard_units' => 'nullable|integer|min:1',
+            'unit_weight_grams' => 'nullable|numeric|min:0.1',
+            'ph_spec' => 'nullable|string|max:64',
+            'viscosity_spec' => 'nullable|string|max:64',
+            'density_spec' => 'nullable|string|max:64',
+            'qc_specs' => 'nullable|array',
+            'lines' => 'required|array|min:1',
+            'lines.*.item_id' => 'required|exists:items,id',
+            'lines.*.phase' => 'required|string|max:64',
+            'lines.*.percentage' => 'required|numeric|min:0.001|max:100',
+            'lines.*.function' => 'nullable|string|max:100',
+            'lines.*.target_temp' => 'nullable|string|max:64',
+            'lines.*.notes' => 'nullable|string|max:255',
         ]);
 
-        // Insert Recipe Lines
-        $lines = $request->input('lines', []);
-        foreach ($lines as $line) {
-            $itemId = $line['item_id'] ?? null;
-            if (!$itemId && !empty($line['item_code'])) {
-                $item = DB::table('items')->where('code', $line['item_code'])->first();
-                if ($item) $itemId = $item->id;
-            }
-            if (!$itemId && !empty($line['item_name'])) {
-                $itemCode = !empty($line['item_code']) ? $line['item_code'] : ('RM-' . str_pad(rand(100, 9999), 5, '0', STR_PAD_LEFT));
-                $cost = isset($line['cost_per_unit']) ? (float)$line['cost_per_unit'] : 5.0;
-                $itemId = DB::table('items')->insertGetId([
-                    'code' => $itemCode,
-                    'name' => $line['item_name'],
-                    'type' => 'raw_material',
-                    'inci_name' => $line['inci_name'] ?? $line['item_name'],
-                    'technical_name' => $line['technical_name'] ?? $line['item_name'],
-                    'function' => $line['function'] ?? 'Active',
-                    'unit' => 'kg',
-                    'cost_per_unit' => $cost,
-                    'created_at' => now(),
-                    'updated_at' => now(),
-                ]);
-            }
+        $totalPct = collect($validated['lines'])->sum(fn($l) => (float)$l['percentage']);
+        if (abs($totalPct - 100.0) > 0.05) {
+            return response()->json([
+                'error' => "Formula total percentage must equal 100.00% (currently " . round($totalPct, 3) . "%).",
+                'error_ar' => "يجب أن يكون إجمالي نسب التركيبة 100% بالضبط (الحالي: " . round($totalPct, 3) . "%).",
+            ], 422);
+        }
 
-            if ($itemId) {
-                $pct = (float)($line['percentage'] ?? 0);
-                $scaleQty = round(($pct / 100.0) * $targetBatchSize, 3);
-                DB::table('formulation_lines')->insert([
-                    'formulation_id' => $formulationId,
-                    'phase' => $line['phase'] ?? 'A',
-                    'item_id' => $itemId,
+        $code = !empty($validated['code']) ? trim($validated['code']) : ('FRM-SK-' . random_int(1000, 9999));
+        while (DB::table('formulations')->where('code', $code)->exists()) {
+            $code = 'FRM-SK-' . random_int(1000, 9999);
+        }
+
+        $user = $request->user();
+        $author = $this->actorName($request);
+        $isAutoApproved = $user && $user->hasAnyRole(['Admin', 'QA Manager']);
+        $status = $isAutoApproved ? 'Approved' : 'Under Review';
+
+        $rawInstructions = $request->input('instructions');
+        if (is_string($rawInstructions) && trim($rawInstructions) !== '') {
+            $instructions = array_values(array_filter(array_map('trim', preg_split('/\r\n|\r|\n/', $rawInstructions))));
+        } elseif (is_array($rawInstructions) && count($rawInstructions) > 0) {
+            $instructions = array_values(array_filter(array_map('trim', $rawInstructions)));
+        } else {
+            $instructions = ['1. Follow phased compounding order under GMP hygiene protocol.'];
+        }
+
+        $targetBatchSize = (float)$validated['target_batch_size'];
+        $standardUnits = !empty($validated['standard_units']) ? (int)$validated['standard_units'] : null;
+        $unitWeightGrams = !empty($validated['unit_weight_grams'])
+            ? (float)$validated['unit_weight_grams']
+            : ($standardUnits ? round(($targetBatchSize * 1000) / $standardUnits, 2) : null);
+        $qcSpecs = $validated['qc_specs'] ?? [];
+
+        $formulationId = DB::transaction(function () use ($code, $validated, $status, $targetBatchSize, $standardUnits, $unitWeightGrams, $author, $instructions, $qcSpecs, $user, $isAutoApproved) {
+            $fId = DB::table('formulations')->insertGetId([
+                'code' => $code,
+                'product_name' => trim($validated['product_name']),
+                'category' => $validated['category'] ?? 'Skincare',
+                'version' => $validated['version'] ?? 'v1.0',
+                'status' => $status,
+                'target_batch_size' => $targetBatchSize,
+                'standard_units' => $standardUnits,
+                'unit_weight_grams' => $unitWeightGrams,
+                'author_name' => $author,
+                'effective_date' => now()->toDateString(),
+                'ph_spec' => $validated['ph_spec'] ?? '5.50 - 6.50',
+                'viscosity_spec' => $validated['viscosity_spec'] ?? '18,000 - 24,000 cP',
+                'density_spec' => $validated['density_spec'] ?? '0.98 - 1.02 g/ml',
+                'method_instructions' => json_encode($instructions),
+                'qc_specs' => count($qcSpecs) > 0 ? json_encode($qcSpecs) : null,
+                'created_at' => now(),
+                'updated_at' => now(),
+            ]);
+
+            $lineRows = [];
+            foreach ($validated['lines'] as $line) {
+                $pct = (float)$line['percentage'];
+                $lineRows[] = [
+                    'formulation_id' => $fId,
+                    'phase' => trim($line['phase']),
+                    'item_id' => $line['item_id'],
                     'percentage' => $pct,
-                    'scale_qty' => $scaleQty,
+                    'scale_qty' => round(($pct / 100.0) * $targetBatchSize, 3),
                     'function' => $line['function'] ?? 'Ingredient',
-                    'target_temp' => $line['target_temp'] ?? ($line['phase'] === 'C' ? '< 38°C' : '75°C'),
+                    'target_temp' => !empty($line['target_temp']) ? $line['target_temp'] : null,
                     'notes' => $line['notes'] ?? '',
                     'created_at' => now(),
                     'updated_at' => now(),
-                ]);
+                ];
             }
-        }
+            DB::table('formulation_lines')->insert($lineRows);
 
-        // Add 21 CFR Part 11 Approval Signatures
-        DB::table('formulation_approvals')->insert([
-            [
-                'formulation_id' => $formulationId,
+            $approvals = [[
+                'formulation_id' => $fId,
                 'role_title' => 'Formulator (R&D)',
                 'approver_name' => $author,
-                'initials' => 'MC',
+                'initials' => $user?->initials ?? 'RD',
                 'signed_at' => now(),
-            ],
-            [
-                'formulation_id' => $formulationId,
-                'role_title' => 'QA Head',
-                'approver_name' => 'Elena Rossi (QA Manager)',
-                'initials' => 'ER',
-                'signed_at' => now(),
-            ]
-        ]);
+            ]];
+            if ($isAutoApproved) {
+                $approvals[] = [
+                    'formulation_id' => $fId,
+                    'role_title' => 'QA Head',
+                    'approver_name' => $author,
+                    'initials' => $user?->initials ?? 'QA',
+                    'signed_at' => now(),
+                ];
+            }
+            DB::table('formulation_approvals')->insert($approvals);
+
+            return $fId;
+        });
+
+        AuditLogger::log($request, 'formulation.created', 'formulation', $code, "Created formulation {$validated['product_name']} ({$status})");
+        AuditLogger::clearDashboardCache();
 
         return response()->json([
             'success' => true,
-            'message' => "Formulation '{$productName}' ({$code}) created and approved with " . count($lines) . " ingredients.",
+            'message' => "Formulation '{$validated['product_name']}' ({$code}) saved ({$status}).",
             'code' => $code,
+            'status' => $status,
             'id' => $formulationId,
         ], 201);
     }
 
-    /**
-     * Add single ingredient line to an existing formulation
-     */
+    public function updateFormulation(Request $request, $code)
+    {
+        $formulation = DB::table('formulations')->where('code', $code)->first();
+        if (!$formulation) {
+            return response()->json(['error' => 'Formulation not found'], 404);
+        }
+
+        $validated = $request->validate([
+            'product_name' => 'sometimes|required|string|max:255',
+            'category' => 'nullable|string|max:100',
+            'target_batch_size' => 'sometimes|required|numeric|min:0.1',
+            'standard_units' => 'nullable|integer|min:1',
+            'unit_weight_grams' => 'nullable|numeric|min:0.1',
+            'qc_specs' => 'nullable|array',
+            'lines' => 'nullable|array|min:1',
+            'lines.*.item_id' => 'required_with:lines|exists:items,id',
+            'lines.*.phase' => 'required_with:lines|string|max:64',
+            'lines.*.percentage' => 'required_with:lines|numeric|min:0.001|max:100',
+            'lines.*.function' => 'nullable|string|max:100',
+            'lines.*.target_temp' => 'nullable|string|max:64',
+            'lines.*.notes' => 'nullable|string|max:255',
+        ]);
+
+        $lines = $validated['lines'] ?? [];
+        if (count($lines) > 0) {
+            $totalPct = collect($lines)->sum(fn($l) => (float)$l['percentage']);
+            if (abs($totalPct - 100.0) > 0.05) {
+                return response()->json([
+                    'error' => "Formula total percentage must equal 100.00% (currently " . round($totalPct, 3) . "%).",
+                    'error_ar' => "يجب أن يكون إجمالي نسب التركيبة 100% بالضبط (الحالي: " . round($totalPct, 3) . "%).",
+                ], 422);
+            }
+        }
+
+        $productName = $validated['product_name'] ?? $formulation->product_name;
+        $category = $validated['category'] ?? ($formulation->category ?? 'Skincare');
+        $targetBatchSize = (float)($validated['target_batch_size'] ?? $formulation->target_batch_size);
+        $standardUnits = array_key_exists('standard_units', $validated)
+            ? ($validated['standard_units'] ? (int)$validated['standard_units'] : null)
+            : ($formulation->standard_units ? (int)$formulation->standard_units : null);
+        $unitWeightGrams = array_key_exists('unit_weight_grams', $validated)
+            ? ($validated['unit_weight_grams'] ? (float)$validated['unit_weight_grams'] : null)
+            : ($standardUnits ? round(($targetBatchSize * 1000) / $standardUnits, 2) : ($formulation->unit_weight_grams ? (float)$formulation->unit_weight_grams : null));
+
+        $rawInstructions = $request->input('instructions');
+        if (is_array($rawInstructions)) {
+            $instructions = array_values(array_filter(array_map('trim', $rawInstructions)));
+        } elseif (is_string($rawInstructions) && trim($rawInstructions) !== '') {
+            $instructions = array_values(array_filter(array_map('trim', preg_split('/\r\n|\r|\n/', $rawInstructions))));
+        } else {
+            $rawInstructions = json_decode($formulation->method_instructions, true) ?? [];
+        $instructions = array_values(array_map(function ($item) {
+            if (is_array($item)) {
+                $phase = $item['phase'] ?? '';
+                $temp = $item['temp'] ?? '';
+                $text = $item['text'] ?? '';
+                $prefix = $phase !== '' ? "[{$phase}]" : '';
+                $tempPart = $temp !== '' ? " ({$temp})" : '';
+                return trim("{$prefix}{$tempPart} {$text}");
+            }
+            return (string)$item;
+        }, is_array($rawInstructions) ? $rawInstructions : []));
+        }
+
+        $qcSpecs = $validated['qc_specs'] ?? [];
+
+        DB::transaction(function () use ($formulation, $productName, $category, $targetBatchSize, $standardUnits, $unitWeightGrams, $instructions, $qcSpecs, $lines) {
+            DB::table('formulations')->where('id', $formulation->id)->update([
+                'product_name' => $productName,
+                'category' => $category,
+                'target_batch_size' => $targetBatchSize,
+                'standard_units' => $standardUnits,
+                'unit_weight_grams' => $unitWeightGrams,
+                'method_instructions' => json_encode($instructions),
+                'qc_specs' => json_encode(is_array($qcSpecs) ? $qcSpecs : []),
+                'updated_at' => now(),
+            ]);
+
+            if (count($lines) > 0) {
+                DB::table('formulation_lines')->where('formulation_id', $formulation->id)->delete();
+                $rows = [];
+                foreach ($lines as $line) {
+                    $pct = (float)$line['percentage'];
+                    $rows[] = [
+                        'formulation_id' => $formulation->id,
+                        'phase' => $line['phase'] ?? 'Phase 1',
+                        'item_id' => $line['item_id'],
+                        'percentage' => $pct,
+                        'scale_qty' => round(($pct / 100.0) * $targetBatchSize, 3),
+                        'function' => $line['function'] ?? 'Ingredient',
+                        'target_temp' => !empty($line['target_temp']) ? $line['target_temp'] : null,
+                        'notes' => $line['notes'] ?? '',
+                        'created_at' => now(),
+                        'updated_at' => now(),
+                    ];
+                }
+                DB::table('formulation_lines')->insert($rows);
+            }
+
+            if (count($qcSpecs) > 0) {
+                $pendingSampleIds = DB::table('qc_samples')
+                    ->join('production_batches', 'qc_samples.batch_number', '=', 'production_batches.batch_number')
+                    ->where('production_batches.formulation_id', $formulation->id)
+                    ->where('qc_samples.status', 'Pending QA release')
+                    ->pluck('qc_samples.id')
+                    ->all();
+
+                if (!empty($pendingSampleIds)) {
+                    DB::table('qc_test_results')->whereIn('qc_sample_id', $pendingSampleIds)->delete();
+                    $testRows = [];
+                    foreach ($pendingSampleIds as $sampleId) {
+                        foreach ($qcSpecs as $sp) {
+                            if (empty($sp['parameter_name'])) {
+                                continue;
+                            }
+                            $testRows[] = [
+                                'qc_sample_id' => $sampleId,
+                                'parameter_name' => $sp['parameter_name'],
+                                'min_spec' => $sp['min_spec'] ?? '',
+                                'max_spec' => !empty($sp['max_spec']) ? $sp['max_spec'] : null,
+                                'actual_result' => '',
+                                'status' => 'Pass',
+                                'created_at' => now(),
+                                'updated_at' => now(),
+                            ];
+                        }
+                    }
+                    if (!empty($testRows)) {
+                        DB::table('qc_test_results')->insert($testRows);
+                    }
+                }
+            }
+        });
+
+        AuditLogger::log($request, 'formulation.updated', 'formulation', $code, "Updated formulation {$productName}");
+        AuditLogger::clearDashboardCache();
+
+        return response()->json([
+            'success' => true,
+            'message' => "Formulation '{$productName}' ({$code}) updated successfully.",
+            'code' => $code,
+        ]);
+    }
+
     public function addFormulationLine(Request $request, $code)
     {
         $formulation = DB::table('formulations')->where('code', $code)->first();
@@ -1284,42 +1812,32 @@ class PhaseOneApiController extends Controller
             return response()->json(['error' => 'Formulation not found'], 404);
         }
 
-        $itemId = $request->input('item_id');
-        if (!$itemId && $request->input('item_name')) {
-            $itemCode = $request->input('item_code', 'RM-' . str_pad(rand(100, 9999), 5, '0', STR_PAD_LEFT));
-            $itemId = DB::table('items')->insertGetId([
-                'code' => $itemCode,
-                'name' => $request->input('item_name'),
-                'type' => 'raw_material',
-                'inci_name' => $request->input('inci_name', $request->input('item_name')),
-                'technical_name' => $request->input('item_name'),
-                'function' => $request->input('function', 'Active'),
-                'unit' => 'kg',
-                'cost_per_unit' => (float)$request->input('cost_per_unit', 5.0),
-                'created_at' => now(),
-                'updated_at' => now(),
-            ]);
-        }
+        $validated = $request->validate([
+            'item_id' => 'required|exists:items,id',
+            'phase' => 'required|string|max:64',
+            'percentage' => 'required|numeric|min:0.001|max:100',
+            'function' => 'nullable|string|max:100',
+            'target_temp' => 'nullable|string|max:64',
+            'notes' => 'nullable|string|max:255',
+        ]);
 
-        if (!$itemId) {
-            return response()->json(['error' => 'Item ID or Item Name required'], 422);
-        }
-
-        $pct = (float)$request->input('percentage', 1.0);
-        $scaleQty = round(($pct / 100.0) * $formulation->target_batch_size, 3);
+        $pct = (float)$validated['percentage'];
+        $scaleQty = round(($pct / 100.0) * (float)$formulation->target_batch_size, 3);
 
         DB::table('formulation_lines')->insert([
             'formulation_id' => $formulation->id,
-            'phase' => $request->input('phase', 'A'),
-            'item_id' => $itemId,
+            'phase' => trim($validated['phase']),
+            'item_id' => $validated['item_id'],
             'percentage' => $pct,
             'scale_qty' => $scaleQty,
-            'function' => $request->input('function', 'Active'),
-            'target_temp' => $request->input('target_temp', 'Ambient 25°C'),
-            'notes' => $request->input('notes', ''),
+            'function' => $validated['function'] ?? 'Ingredient',
+            'target_temp' => $validated['target_temp'] ?? null,
+            'notes' => $validated['notes'] ?? '',
             'created_at' => now(),
             'updated_at' => now(),
         ]);
+
+        AuditLogger::log($request, 'formulation.line_added', 'formulation', $code, "Added ingredient to {$code} ({$pct}%)");
 
         return response()->json([
             'success' => true,
@@ -1328,89 +1846,283 @@ class PhaseOneApiController extends Controller
     }
 
     /**
-     * Create Production Batch & Dispense Steps Directly From Formulation
+     * QA Approval Gate for Formulations (Under Review / Draft -> Approved)
      */
-    public function createBatchFromFormulation(Request $request, $code)
+    public function approveFormulation(Request $request, $code)
     {
         $formulation = DB::table('formulations')->where('code', $code)->first();
         if (!$formulation) {
             return response()->json(['error' => 'Formulation not found'], 404);
         }
 
-        $targetSize = $request->input('target_size', $formulation->target_batch_size);
-        $lineCode = $request->input('line_code', 'L01');
-        $batchNumber = 'B-' . date('y') . '-' . str_pad(rand(100, 999), 4, '0', STR_PAD_LEFT);
+        $totalPct = (float)DB::table('formulation_lines')->where('formulation_id', $formulation->id)->sum('percentage');
+        if (abs($totalPct - 100.0) > 0.05) {
+            return response()->json([
+                'error' => "Cannot approve formulation {$code}: total composition is " . round($totalPct, 3) . "% (must be 100.00%).",
+                'error_ar' => "لا يمكن اعتماد التركيبة {$code} لأن إجمالي النسب " . round($totalPct, 3) . "% وليس 100%.",
+            ], 422);
+        }
 
-        $batchId = DB::table('production_batches')->insertGetId([
-            'batch_number' => $batchNumber,
-            'formulation_id' => $formulation->id,
-            'product_name' => $formulation->product_name,
-            'target_size' => $targetSize,
-            'line_code' => $lineCode,
-            'start_time' => date('H:i'),
-            'end_time' => date('H:i', strtotime('+8 hours')),
-            'progress' => 0,
-            'status' => 'Scheduled',
-            'created_at' => now(),
-            'updated_at' => now(),
+        $user = $request->user();
+        $actor = $this->actorName($request);
+
+        DB::transaction(function () use ($formulation, $user, $actor) {
+            DB::table('formulations')->where('id', $formulation->id)->update([
+                'status' => 'Approved',
+                'effective_date' => now()->toDateString(),
+                'updated_at' => now(),
+            ]);
+
+            DB::table('formulation_approvals')->insert([
+                'formulation_id' => $formulation->id,
+                'role_title' => 'QA Head',
+                'approver_name' => $actor,
+                'initials' => $user?->initials ?? 'QA',
+                'signed_at' => now(),
+            ]);
+        });
+
+        AuditLogger::log($request, 'formulation.approved', 'formulation', $code, "QA approved formulation {$code}");
+        AuditLogger::clearDashboardCache();
+
+        return response()->json([
+            'success' => true,
+            'message' => "Formulation {$code} approved for manufacturing.",
         ]);
+    }
 
-        // Auto-generate Dispense Steps for each line
+    /**
+     * Check Pre-Production Material Availability (Zero N+1)
+     */
+    private function computeFormulationAvailability($formulation, float $targetSize): array
+    {
         $lines = DB::table('formulation_lines')
             ->join('items', 'formulation_lines.item_id', '=', 'items.id')
             ->where('formulation_id', $formulation->id)
-            ->select('formulation_lines.*', 'items.code as item_code', 'items.name as item_name')
+            ->select('formulation_lines.*', 'items.code as item_code', 'items.name as item_name', 'items.unit as item_unit')
             ->orderBy('formulation_lines.phase')
             ->orderBy('formulation_lines.id')
             ->get();
 
-        $stepNumber = 1;
+        $itemIds = $lines->pluck('item_id')->unique()->all();
+        $itemCodes = $lines->pluck('item_code')->unique()->all();
+        $stockMaps = $this->fetchStockMapsForItems($itemIds, $itemCodes);
+
+        $materials = [];
+        $shortages = [];
+        $stepNum = 1;
+
+        $baseSize = (float)($formulation->target_batch_size ?: 100);
+        $scaleFactor = $baseSize > 0 ? round($targetSize / $baseSize, 4) : 1.0;
+
         foreach ($lines as $line) {
-            // Recalculate target weight according to chosen batch size
-            $scaledTargetWeight = round(($line->percentage / 100.0) * $targetSize, 3);
+            $baseQty = round(((float)$line->percentage / 100.0) * $baseSize, 3);
+            $requiredQty = round(((float)$line->percentage / 100.0) * $targetSize, 3);
+            $approvedQty = $stockMaps['approved'][$line->item_id] ?? 0.0;
+            $quarantineQty = $stockMaps['quarantine'][$line->item_id] ?? 0.0;
+            $reservedQty = $stockMaps['reserved'][$line->item_code] ?? 0.0;
+            $bestLot = $stockMaps['bestLots'][$line->item_id] ?? null;
 
-            // Find best FEFO approved lot
-            $bestLot = DB::table('lots')
-                ->where('item_id', $line->item_id)
-                ->where('status', 'Approved')
-                ->orderBy('expiry_date', 'asc')
-                ->first();
+            $netAvailable = max(0, round($approvedQty - $reservedQty, 3));
+            $shortage = max(0, round($requiredQty - $netAvailable, 3));
 
-            DB::table('batch_dispense_steps')->insert([
-                'batch_id' => $batchId,
-                'step_number' => $stepNumber++,
+            $entry = [
+                'step' => $stepNum++,
                 'phase' => $line->phase,
-                'material_name' => $line->item_name,
+                'item_id' => $line->item_id,
                 'item_code' => $line->item_code,
-                'scanned_lot_number' => $bestLot ? $bestLot->lot_number : null,
-                'target_weight' => $scaledTargetWeight,
-                'actual_weight' => null,
-                'tolerance_percent' => 0.50,
-                'scale_id' => 'WS-02',
-                'operator_name' => null,
-                'is_signed' => false,
-                'signed_at' => null,
-                'created_at' => now(),
-                'updated_at' => now(),
-            ]);
+                'item_name' => $line->item_name,
+                'unit' => $line->item_unit ?? 'kg',
+                'percentage' => (float)$line->percentage,
+                'base_qty' => $baseQty,
+                'required_qty' => $requiredQty,
+                'approved_qty' => round($approvedQty, 3),
+                'reserved_qty' => round($reservedQty, 3),
+                'net_available' => $netAvailable,
+                'quarantine_qty' => round($quarantineQty, 3),
+                'shortage_qty' => $shortage,
+                'is_available' => $shortage <= 0,
+                'best_lot' => $bestLot ? $bestLot->lot_number : null,
+            ];
+
+            $materials[] = $entry;
+            if ($shortage > 0) {
+                $shortages[] = $entry;
+            }
         }
 
-        return response()->json([
-            'success' => true,
-            'message' => "Production Batch {$batchNumber} generated with {$lines->count()} electronic dispensing steps.",
-            'batch_number' => $batchNumber,
-            'batch_id' => $batchId,
-        ], 201);
+        return [
+            'can_produce' => count($shortages) === 0 && count($materials) > 0,
+            'base_batch_size' => $baseSize,
+            'standard_units' => $formulation->standard_units ? (int)$formulation->standard_units : null,
+            'unit_weight_grams' => $formulation->unit_weight_grams ? (float)$formulation->unit_weight_grams : null,
+            'scale_factor' => $scaleFactor,
+            'target_size' => $targetSize,
+            'materials' => $materials,
+            'shortages' => $shortages,
+        ];
+    }
+
+    public function checkFormulationAvailabilityApi(Request $request, $code)
+    {
+        $formulation = DB::table('formulations')->where('code', $code)->first();
+        if (!$formulation) {
+            return response()->json(['error' => 'Formulation not found'], 404);
+        }
+
+        $targetSize = (float)$request->query('target_size', $formulation->target_batch_size);
+        if ($targetSize <= 0) {
+            $targetSize = (float)$formulation->target_batch_size;
+        }
+
+        $result = $this->computeFormulationAvailability($formulation, $targetSize);
+        $result['formulation_code'] = $formulation->code;
+        $result['product_name'] = $formulation->product_name;
+        $result['status'] = $formulation->status;
+
+        return response()->json($result);
     }
 
     /**
-     * Shopfloor Dispensing Station
+     * Launch Production Batch from Approved Formulation (Locked + Shortage Gate + Zero N+1)
+     */
+    public function createBatchFromFormulation(Request $request, $code)
+    {
+        $validated = $request->validate([
+            'target_size' => 'nullable|numeric|min:0.1',
+            'target_units' => 'nullable|integer|min:1',
+            'line_code' => 'nullable|string|max:16',
+        ]);
+
+        $formulation = DB::table('formulations')->where('code', $code)->first();
+        if (!$formulation) {
+            return response()->json(['error' => 'Formulation not found'], 404);
+        }
+
+        if ($formulation->status !== 'Approved') {
+            return response()->json([
+                'error' => "Formulation {$code} is '{$formulation->status}'. Only Approved formulations can launch production batches.",
+                'error_ar' => "التركيبة {$code} حالتها '{$formulation->status}'. يجب اعتمادها من ضمان الجودة أولاً قبل التصنيع.",
+            ], 422);
+        }
+
+        $targetSize = (float)($validated['target_size'] ?? $formulation->target_batch_size);
+        $targetUnits = !empty($validated['target_units'])
+            ? (int)$validated['target_units']
+            : ($formulation->standard_units && (float)$formulation->target_batch_size > 0
+                ? (int)round(((float)$formulation->standard_units / (float)$formulation->target_batch_size) * $targetSize)
+                : null);
+        $lineCode = $validated['line_code'] ?? 'L01';
+
+        $res = DB::transaction(function () use ($formulation, $targetSize, $targetUnits, $lineCode) {
+            $lines = DB::table('formulation_lines')
+                ->join('items', 'formulation_lines.item_id', '=', 'items.id')
+                ->where('formulation_id', $formulation->id)
+                ->select('formulation_lines.*', 'items.code as item_code', 'items.name as item_name')
+                ->orderBy('formulation_lines.phase')
+                ->orderBy('formulation_lines.id')
+                ->get();
+
+            $itemIds = $lines->pluck('item_id')->unique()->all();
+            if (!empty($itemIds)) {
+                // Lock candidate lots to prevent concurrent double-allocation race conditions
+                DB::table('lots')->whereIn('item_id', $itemIds)->lockForUpdate()->get();
+            }
+
+            $availability = $this->computeFormulationAvailability($formulation, $targetSize);
+            if (!$availability['can_produce']) {
+                $first = $availability['shortages'][0] ?? null;
+                $firstDesc = $first
+                    ? "Material #{$first['step']} ({$first['item_name']} - {$first['item_code']}): need {$first['required_qty']} {$first['unit']}, net available {$first['net_available']} {$first['unit']} (short {$first['shortage_qty']} {$first['unit']})"
+                    : 'No formulation ingredients defined.';
+
+                return [
+                    'status' => 422,
+                    'body' => [
+                        'error' => "Production blocked due to raw material shortage. {$firstDesc}",
+                        'shortage_count' => count($availability['shortages']),
+                        'shortages' => $availability['shortages'],
+                        'materials' => $availability['materials'],
+                    ],
+                ];
+            }
+
+            do {
+                $batchNumber = 'B-' . date('y') . '-' . random_int(1000, 9999);
+            } while (DB::table('production_batches')->where('batch_number', $batchNumber)->exists());
+
+            $bId = DB::table('production_batches')->insertGetId([
+                'batch_number' => $batchNumber,
+                'formulation_id' => $formulation->id,
+                'product_name' => $formulation->product_name,
+                'target_size' => $targetSize,
+                'target_units' => $targetUnits,
+                'line_code' => $lineCode,
+                'start_time' => date('H:i'),
+                'end_time' => date('H:i', strtotime('+8 hours')),
+                'progress' => 0,
+                'status' => 'Scheduled',
+                'created_at' => now(),
+                'updated_at' => now(),
+            ]);
+
+            $bestLotByItem = collect($availability['materials'])->pluck('best_lot', 'item_id');
+            $stepRows = [];
+            $stepNumber = 1;
+            foreach ($lines as $line) {
+                $stepRows[] = [
+                    'batch_id' => $bId,
+                    'step_number' => $stepNumber++,
+                    'phase' => $line->phase,
+                    'material_name' => $line->item_name,
+                    'item_code' => $line->item_code,
+                    'scanned_lot_number' => $bestLotByItem->get($line->item_id),
+                    'target_weight' => round(((float)$line->percentage / 100.0) * $targetSize, 3),
+                    'actual_weight' => null,
+                    'tolerance_percent' => 0.50,
+                    'scale_id' => 'WS-02',
+                    'operator_name' => null,
+                    'is_signed' => false,
+                    'signed_at' => null,
+                    'created_at' => now(),
+                    'updated_at' => now(),
+                ];
+            }
+            DB::table('batch_dispense_steps')->insert($stepRows);
+
+            return [
+                'status' => 201,
+                'body' => [
+                    'success' => true,
+                    'message' => "Production Batch {$batchNumber} launched with {$lines->count()} electronic dispensing steps.",
+                    'batch_number' => $batchNumber,
+                    'batch_id' => $bId,
+                ],
+            ];
+        });
+
+        if ($res['status'] === 201) {
+            AuditLogger::log($request, 'batch.launched', 'production_batch', $res['body']['batch_number'], "Launched batch {$res['body']['batch_number']} ({$formulation->product_name}, {$targetSize} kg)");
+            AuditLogger::clearDashboardCache();
+        }
+
+        return response()->json($res['body'], $res['status']);
+    }
+
+    /**
+     * Shopfloor Dispensing Station (Zero N+1)
      */
     public function getDispensing($batchNumber = null)
     {
         if (!$batchNumber || $batchNumber === 'default') {
-            $batch = DB::table('production_batches')->where('status', 'Running')->first()
-                ?? DB::table('production_batches')->first();
+            $batch = DB::table('production_batches')
+                ->where('progress', '<', 100)
+                ->whereExists(function ($q) {
+                    $q->select(DB::raw(1))->from('batch_dispense_steps')->whereColumn('batch_dispense_steps.batch_id', 'production_batches.id');
+                })
+                ->orderByDesc('id')
+                ->first()
+                ?? DB::table('production_batches')->orderByDesc('id')->first();
         } else {
             $batch = DB::table('production_batches')->where('batch_number', $batchNumber)->first();
         }
@@ -1425,15 +2137,90 @@ class PhaseOneApiController extends Controller
             ->get();
 
         $allBatches = DB::table('production_batches')
-            ->select('batch_number', 'product_name', 'status', 'line_code', 'progress')
+            ->where('progress', '<', 100)
+            ->whereExists(function ($q) {
+                $q->select(DB::raw(1))
+                    ->from('batch_dispense_steps')
+                    ->whereColumn('batch_dispense_steps.batch_id', 'production_batches.id');
+            })
+            ->select('batch_number', 'product_name', 'status', 'line_code', 'progress', 'target_size', 'target_units')
+            ->orderByDesc('id')
             ->get();
+
+        // Single aggregate query for all saved formulations so operators can launch & scale any product right from Stage 4 (Zero N+1!)
+        $savedFormulations = DB::table('formulations')
+            ->leftJoin('formulation_lines', 'formulations.id', '=', 'formulation_lines.formulation_id')
+            ->select(
+                'formulations.id',
+                'formulations.code',
+                'formulations.product_name',
+                'formulations.category',
+                'formulations.version',
+                'formulations.status',
+                'formulations.target_batch_size',
+                'formulations.standard_units',
+                'formulations.unit_weight_grams',
+                DB::raw('COUNT(formulation_lines.id) as lines_count')
+            )
+            ->groupBy(
+                'formulations.id',
+                'formulations.code',
+                'formulations.product_name',
+                'formulations.category',
+                'formulations.version',
+                'formulations.status',
+                'formulations.target_batch_size',
+                'formulations.standard_units',
+                'formulations.unit_weight_grams'
+            )
+            ->orderBy('formulations.product_name')
+            ->get();
+
+        // Single aggregate query for all finished goods stock by item name (Zero N+1!)
+        $stockByProduct = DB::table('lots')
+            ->join('items', 'lots.item_id', '=', 'items.id')
+            ->where('items.type', 'finished_good')
+            ->where('lots.status', 'Approved')
+            ->selectRaw('items.name as product_name, COALESCE(SUM(lots.quantity), 0) as qty')
+            ->groupBy('items.name')
+            ->pluck('qty', 'product_name');
+
+        $totalFinishedStock = (float)$stockByProduct->sum();
+        $todayStr = now()->toDateString();
+
+        $completedBatches = DB::table('production_batches')
+            ->where('progress', '>=', 100)
+            ->whereExists(function ($q) {
+                $q->select(DB::raw(1))
+                    ->from('batch_dispense_steps')
+                    ->whereColumn('batch_dispense_steps.batch_id', 'production_batches.id');
+            })
+            ->orderByDesc('updated_at')
+            ->get()
+            ->map(function ($b) use ($todayStr, $stockByProduct) {
+                $dateVal = $b->updated_at
+                    ? Carbon::parse($b->updated_at)->toDateString()
+                    : ($b->created_at ? Carbon::parse($b->created_at)->toDateString() : $todayStr);
+                return [
+                    'batch_number' => $b->batch_number,
+                    'product_name' => $b->product_name,
+                    'line_code' => $b->line_code,
+                    'status' => $b->status,
+                    'progress' => $b->progress,
+                    'added_qty' => (float)($b->target_size ?? 0),
+                    'product_stock_qty' => round((float)($stockByProduct->get($b->product_name) ?? 0), 2),
+                    'date' => $dateVal,
+                    'is_today' => $dateVal === $todayStr,
+                ];
+            });
 
         return response()->json([
             'batch' => [
                 'id' => $batch->id,
                 'batchNumber' => $batch->batch_number,
                 'productName' => $batch->product_name,
-                'targetSize' => number_format($batch->target_size ?? 1000, 2) . ' kg',
+                'targetSize' => number_format((float)($batch->target_size ?? 1000), 2) . ' kg',
+                'targetUnits' => $batch->target_units ? (int)$batch->target_units : null,
                 'line' => $batch->line_code,
                 'status' => $batch->status,
                 'progress' => $batch->progress,
@@ -1443,48 +2230,149 @@ class PhaseOneApiController extends Controller
             ],
             'steps' => $steps,
             'allBatches' => $allBatches,
+            'savedFormulations' => $savedFormulations,
+            'completedBatches' => $completedBatches,
+            'totalFinishedStock' => round($totalFinishedStock, 2),
         ]);
     }
 
     /**
-     * Confirm & Electronically Sign Dispense Step
+     * Confirm & Electronically Sign Dispense Step (Locked + Idempotent + Tolerance + Expiry + Ledger)
      */
     public function signDispenseStep(Request $request)
     {
-        $stepId = $request->input('stepId');
-        $actualWeight = $request->input('actualWeight');
-        $operator = $request->input('operator', 'Giulia Romano (Dispense Operator)');
-        $isManual = (bool)$request->input('isManual', false);
-        $manualReason = $request->input('manualReason', '');
-        $tareWeight = (float)$request->input('tareWeight', 0.0);
+        $validated = $request->validate([
+            'stepId' => 'required|integer|exists:batch_dispense_steps,id',
+            'actualWeight' => 'nullable|numeric|min:0.001',
+            'scannedLotNumber' => 'nullable|string|max:64',
+            'isManual' => 'nullable|boolean',
+            'manualReason' => 'nullable|string|max:255',
+            'tareWeight' => 'nullable|numeric|min:0',
+        ]);
 
-        $step = DB::table('batch_dispense_steps')->where('id', $stepId)->first();
-        if (!$step) {
-            return response()->json(['error' => 'Step not found'], 404);
-        }
+        $user = $request->user();
+        $operator = $this->actorName($request, 'Shopfloor Operator');
+        $isManual = (bool)($validated['isManual'] ?? false);
+        $manualReason = trim((string)($validated['manualReason'] ?? ''));
+        $tareWeight = (float)($validated['tareWeight'] ?? 0.0);
 
-        DB::table('batch_dispense_steps')
-            ->where('id', $stepId)
-            ->update([
-                'actual_weight' => $actualWeight ?? $step->target_weight,
+        $res = DB::transaction(function () use ($validated, $user, $operator, $isManual, $manualReason, $tareWeight) {
+            $step = DB::table('batch_dispense_steps')->where('id', $validated['stepId'])->lockForUpdate()->first();
+            if (!$step) {
+                return ['status' => 404, 'body' => ['error' => 'Dispense step not found']];
+            }
+
+            if ($step->is_signed) {
+                return [
+                    'status' => 409,
+                    'body' => [
+                        'error' => "Dispense Step #{$step->step_number} ({$step->material_name}) is already signed and locked.",
+                        'error_ar' => "تم توقيع وخصم الخطوة #{$step->step_number} بالفعل.",
+                    ],
+                ];
+            }
+
+            $deduct = round((float)($validated['actualWeight'] ?? $step->target_weight), 3);
+            $target = (float)$step->target_weight;
+            $tolPct = (float)($step->tolerance_percent ?? 0.50);
+            $diffPct = $target > 0 ? (abs($deduct - $target) / $target) * 100.0 : 0.0;
+
+            if ($diffPct > $tolPct && !$isManual) {
+                return [
+                    'status' => 422,
+                    'body' => [
+                        'error' => "Weight {$deduct} kg deviates by " . round($diffPct, 2) . "% (allowed ±{$tolPct}%). Enable Manual Override with deviation reason if authorized.",
+                        'error_ar' => "الوزن {$deduct} كجم خارج نطاق التسامح (±{$tolPct}%). فعّل التجاوز اليدوي مع ذكر السبب أو أعد الوزن.",
+                    ],
+                ];
+            }
+            if ($isManual && $manualReason === '') {
+                return [
+                    'status' => 422,
+                    'body' => [
+                        'error' => 'A deviation reason is mandatory for manual weight overrides under 21 CFR Part 11.',
+                        'error_ar' => 'يجب كتابة سبب التعديل اليدوي للالتزام بمعايير الجودة.',
+                    ],
+                ];
+            }
+
+            $lotNumber = !empty($validated['scannedLotNumber'])
+                ? trim($validated['scannedLotNumber'])
+                : $step->scanned_lot_number;
+
+            $lot = null;
+            if ($lotNumber) {
+                $lot = DB::table('lots')
+                    ->join('items', 'lots.item_id', '=', 'items.id')
+                    ->where('lots.lot_number', $lotNumber)
+                    ->select('lots.*', 'items.code as item_code')
+                    ->lockForUpdate()
+                    ->first();
+
+                if (!$lot) {
+                    return ['status' => 422, 'body' => ['error' => "Scanned lot {$lotNumber} not found."]];
+                }
+                if ($lot->item_code !== $step->item_code) {
+                    return [
+                        'status' => 422,
+                        'body' => [
+                            'error' => "Wrong material scanned! Lot {$lotNumber} belongs to {$lot->item_code}, expected {$step->item_code}.",
+                            'error_ar' => "خطأ في الخامة! اللوت {$lotNumber} لا يطابق كود المادة المطلوبة ({$step->item_code}).",
+                        ],
+                    ];
+                }
+                if ($lot->status !== 'Approved') {
+                    return [
+                        'status' => 422,
+                        'body' => [
+                            'error' => "Lot {$lot->lot_number} is {$lot->status}, not Approved. Cannot dispense.",
+                            'error_ar' => "اللوت {$lot->lot_number} حالته {$lot->status} وغير معتمد للصرف.",
+                        ],
+                    ];
+                }
+                if ($lot->expiry_date && $lot->expiry_date < Carbon::today()->toDateString()) {
+                    return [
+                        'status' => 422,
+                        'body' => [
+                            'error' => "Lot {$lot->lot_number} expired on {$lot->expiry_date} and is blocked from dispensing.",
+                            'error_ar' => "اللوت {$lot->lot_number} منتهي الصلاحية ({$lot->expiry_date}) وممنوع صرفه.",
+                        ],
+                    ];
+                }
+                if ((float)$lot->quantity + 0.001 < $deduct) {
+                    return [
+                        'status' => 422,
+                        'body' => [
+                            'error' => "Insufficient stock in lot {$lot->lot_number}: need {$deduct} kg, available {$lot->quantity} kg.",
+                            'error_ar' => "رصيد اللوت {$lot->lot_number} لا يكفي: المطلوب {$deduct} كجم والمتاح {$lot->quantity} كجم.",
+                        ],
+                    ];
+                }
+            }
+
+            $batch = DB::table('production_batches')->where('id', $step->batch_id)->lockForUpdate()->first();
+
+            DB::table('batch_dispense_steps')->where('id', $step->id)->update([
+                'scanned_lot_number' => $lotNumber,
+                'actual_weight' => $deduct,
+                'operator_id' => $user?->id,
                 'operator_name' => $operator,
                 'is_signed' => true,
+                'is_manual_override' => $isManual,
+                'manual_reason' => $isManual ? $manualReason : null,
+                'tare_weight' => $tareWeight,
                 'signed_at' => now(),
                 'updated_at' => now(),
             ]);
 
-        // If lot was scanned, deduct from inventory ledger
-        if ($step->scanned_lot_number) {
-            $lot = DB::table('lots')->where('lot_number', $step->scanned_lot_number)->first();
             if ($lot) {
-                $deduct = (float)($actualWeight ?? $step->target_weight);
-                $newQty = max(0, (float)$lot->quantity - $deduct);
+                $newQty = max(0, round((float)$lot->quantity - $deduct, 3));
                 DB::table('lots')->where('id', $lot->id)->update([
                     'quantity' => $newQty,
                     'updated_at' => now(),
                 ]);
 
-                $logNote = "Weighed & consumed for batch {$step->batch_id} on scale {$step->scale_id}";
+                $logNote = "Dispensed for batch " . ($batch->batch_number ?? $step->batch_id) . " on scale {$step->scale_id}";
                 if ($isManual) {
                     $logNote .= " [MANUAL OVERRIDE: {$manualReason}]";
                 }
@@ -1497,97 +2385,135 @@ class PhaseOneApiController extends Controller
                     'transaction_type' => 'dispensing_consume',
                     'quantity_change' => -$deduct,
                     'running_balance' => $newQty,
-                    'source_document' => 'BMR-STEP-' . $step->step_number,
+                    'source_document' => ($batch->batch_number ?? 'BATCH') . '-S' . $step->step_number,
                     'user_name' => $operator,
                     'notes' => $logNote,
                     'created_at' => now(),
                 ]);
             }
+
+            $totalSteps = DB::table('batch_dispense_steps')->where('batch_id', $step->batch_id)->count();
+            $signedSteps = DB::table('batch_dispense_steps')->where('batch_id', $step->batch_id)->where('is_signed', true)->count();
+            $progress = $totalSteps > 0 ? (int)round(($signedSteps / $totalSteps) * 100) : 0;
+
+            DB::table('production_batches')->where('id', $step->batch_id)->update([
+                'progress' => $progress,
+                'status' => $progress >= 100 ? 'Completed' : 'Running',
+                'updated_at' => now(),
+            ]);
+
+            $qcSampleNumber = null;
+            if ($progress >= 100 && $batch && !DB::table('qc_samples')->where('batch_number', $batch->batch_number)->exists()) {
+                do {
+                    $qcSampleNumber = 'QC-S-' . random_int(100000, 999999);
+                } while (DB::table('qc_samples')->where('sample_number', $qcSampleNumber)->exists());
+
+                $sampleId = DB::table('qc_samples')->insertGetId([
+                    'sample_number' => $qcSampleNumber,
+                    'batch_number' => $batch->batch_number,
+                    'product_name' => $batch->product_name,
+                    'status' => 'Pending QA release',
+                    'analyst_name' => 'Awaiting QC Analyst',
+                    'coa_filename' => "COA-{$qcSampleNumber}.pdf",
+                    'created_at' => now(),
+                    'updated_at' => now(),
+                ]);
+
+                $formula = $batch->formulation_id ? DB::table('formulations')->where('id', $batch->formulation_id)->first() : null;
+                $customSpecs = ($formula && !empty($formula->qc_specs)) ? json_decode($formula->qc_specs, true) : [];
+                $qcRows = [];
+                if (is_array($customSpecs) && count($customSpecs) > 0) {
+                    foreach ($customSpecs as $sp) {
+                        if (empty($sp['parameter_name'])) {
+                            continue;
+                        }
+                        $qcRows[] = [
+                            'qc_sample_id' => $sampleId,
+                            'parameter_name' => $sp['parameter_name'],
+                            'min_spec' => $sp['min_spec'] ?? '',
+                            'max_spec' => !empty($sp['max_spec']) ? $sp['max_spec'] : null,
+                            'actual_result' => '',
+                            'status' => 'Pass',
+                            'created_at' => now(),
+                            'updated_at' => now(),
+                        ];
+                    }
+                }
+                if (count($qcRows) === 0) {
+                    $qcRows[] = ['qc_sample_id' => $sampleId, 'parameter_name' => 'Appearance & Homogeneity', 'min_spec' => 'Conforms to standard', 'max_spec' => null, 'actual_result' => 'Conforms', 'status' => 'Pass', 'created_at' => now(), 'updated_at' => now()];
+                    if ($formula && !empty($formula->ph_spec)) {
+                        $qcRows[] = ['qc_sample_id' => $sampleId, 'parameter_name' => 'pH @ 25°C', 'min_spec' => $formula->ph_spec, 'max_spec' => null, 'actual_result' => '', 'status' => 'Pass', 'created_at' => now(), 'updated_at' => now()];
+                    }
+                    if ($formula && !empty($formula->viscosity_spec)) {
+                        $qcRows[] = ['qc_sample_id' => $sampleId, 'parameter_name' => 'Viscosity @ 25°C', 'min_spec' => $formula->viscosity_spec, 'max_spec' => null, 'actual_result' => '', 'status' => 'Pass', 'created_at' => now(), 'updated_at' => now()];
+                    }
+                    if ($formula && !empty($formula->density_spec)) {
+                        $qcRows[] = ['qc_sample_id' => $sampleId, 'parameter_name' => 'Density @ 20°C', 'min_spec' => $formula->density_spec, 'max_spec' => null, 'actual_result' => '', 'status' => 'Pass', 'created_at' => now(), 'updated_at' => now()];
+                    }
+                }
+                DB::table('qc_test_results')->insert($qcRows);
+            }
+
+            return [
+                'status' => 200,
+                'batchNumber' => $batch?->batch_number ?? (string)$step->batch_id,
+                'step' => $step,
+                'deduct' => $deduct,
+                'body' => [
+                    'success' => true,
+                    'message' => "Dispense Step #{$step->step_number} ({$step->material_name}) signed.",
+                    'isManual' => $isManual,
+                    'batchProgress' => $progress,
+                    'qcSampleCreated' => $qcSampleNumber,
+                    'signedAt' => now()->format('d M Y · H:i:s'),
+                ],
+            ];
+        });
+
+        if ($res['status'] === 200) {
+            AuditLogger::log(
+                $request,
+                'dispensing.signed',
+                'production_batch',
+                $res['batchNumber'],
+                "Signed step #{$res['step']->step_number} ({$res['step']->material_name}: {$res['deduct']} kg)"
+            );
+            AuditLogger::clearDashboardCache();
         }
 
-        // Auto-recalculate Production Batch overall progress
-        $totalSteps = DB::table('batch_dispense_steps')->where('batch_id', $step->batch_id)->count();
-        $signedSteps = DB::table('batch_dispense_steps')->where('batch_id', $step->batch_id)->where('is_signed', true)->count();
-        $progress = $totalSteps > 0 ? round(($signedSteps / $totalSteps) * 100) : 0;
-        
-        DB::table('production_batches')->where('id', $step->batch_id)->update([
-            'progress' => $progress,
-            'status' => $progress >= 100 ? 'Completed' : 'Running',
-            'updated_at' => now(),
-        ]);
-
-        return response()->json([
-            'success' => true,
-            'message' => "Dispense Step #{$step->step_number} ({$step->material_name}) signed (" . ($isManual ? "Manual Override" : "Scale Telemetry") . ")",
-            'isManual' => $isManual,
-            'batchProgress' => $progress,
-            'signedAt' => now()->format('d M Y · H:i:s'),
-        ]);
+        return response()->json($res['body'], $res['status']);
     }
 
     /**
-     * QC Laboratory Testing & Specs (LIMS & Batch Disposition)
+     * QC Laboratory Testing & Specs (Pure Read - Zero Mutations on GET)
      */
-    public function getQualityReview($sampleNumber = 'QC-S-004182')
+    public function getQualityReview($sampleNumber = 'default')
     {
-        // Ensure standard samples exist for demo & production batches
-        if (!DB::table('qc_samples')->where('sample_number', 'QC-S-004185')->exists()) {
-            $s2Id = DB::table('qc_samples')->insertGetId([
-                'sample_number' => 'QC-S-004185',
-                'batch_number' => 'B-25-0415',
-                'product_name' => 'Anti-Aging Renewal Cream 50ml',
-                'status' => 'Pending QA release',
-                'analyst_name' => 'Luca Bellini (Senior Analyst)',
-                'coa_filename' => 'COA-QC-004185.pdf',
-                'created_at' => now(),
-                'updated_at' => now(),
-            ]);
-            DB::table('qc_test_results')->insert([
-                ['qc_sample_id' => $s2Id, 'parameter_name' => 'Appearance', 'min_spec' => 'Smooth ivory cream', 'max_spec' => null, 'actual_result' => 'Conforms (Smooth ivory)', 'status' => 'Pass', 'created_at' => now(), 'updated_at' => now()],
-                ['qc_sample_id' => $s2Id, 'parameter_name' => 'Color', 'min_spec' => 'Ivory to off-white', 'max_spec' => null, 'actual_result' => 'Off-white ivory', 'status' => 'Pass', 'created_at' => now(), 'updated_at' => now()],
-                ['qc_sample_id' => $s2Id, 'parameter_name' => 'Odor', 'min_spec' => 'Subtle botanical floral', 'max_spec' => null, 'actual_result' => 'Subtle botanical (Conforms)', 'status' => 'Pass', 'created_at' => now(), 'updated_at' => now()],
-                ['qc_sample_id' => $s2Id, 'parameter_name' => 'pH @ 25°C', 'min_spec' => '5.50', 'max_spec' => '6.50', 'actual_result' => '5.85', 'status' => 'Pass', 'created_at' => now(), 'updated_at' => now()],
-                ['qc_sample_id' => $s2Id, 'parameter_name' => 'Viscosity @ 25°C', 'min_spec' => '18,000 cP', 'max_spec' => '24,000 cP', 'actual_result' => '21,450 cP', 'status' => 'Pass', 'created_at' => now(), 'updated_at' => now()],
-                ['qc_sample_id' => $s2Id, 'parameter_name' => 'Density @ 20°C', 'min_spec' => '0.980 g/ml', 'max_spec' => '1.020 g/ml', 'actual_result' => '0.995 g/ml', 'status' => 'Pass', 'created_at' => now(), 'updated_at' => now()],
-                ['qc_sample_id' => $s2Id, 'parameter_name' => 'Microbiology (TVC)', 'min_spec' => '< 100 CFU/g (ISO 17516)', 'max_spec' => '< 100 CFU/g', 'actual_result' => '< 10 CFU/g (Conforms)', 'status' => 'Pass', 'created_at' => now(), 'updated_at' => now()],
-            ]);
-        }
-
-        if (!DB::table('qc_samples')->where('sample_number', 'QC-S-004189')->exists()) {
-            $s3Id = DB::table('qc_samples')->insertGetId([
-                'sample_number' => 'QC-S-004189',
-                'batch_number' => 'B-25-0416',
-                'product_name' => 'Gentle Purifying Micellar Water 200ml',
-                'status' => 'Pending QA release',
-                'analyst_name' => 'Luca Bellini (Senior Analyst)',
-                'coa_filename' => 'COA-QC-004189.pdf',
-                'created_at' => now(),
-                'updated_at' => now(),
-            ]);
-            DB::table('qc_test_results')->insert([
-                ['qc_sample_id' => $s3Id, 'parameter_name' => 'Appearance', 'min_spec' => 'Clear liquid', 'max_spec' => null, 'actual_result' => 'Clear aqueous liquid', 'status' => 'Pass', 'created_at' => now(), 'updated_at' => now()],
-                ['qc_sample_id' => $s3Id, 'parameter_name' => 'Color', 'min_spec' => 'Colorless', 'max_spec' => null, 'actual_result' => 'Colorless transparent', 'status' => 'Pass', 'created_at' => now(), 'updated_at' => now()],
-                ['qc_sample_id' => $s3Id, 'parameter_name' => 'Odor', 'min_spec' => 'Characteristic unperfumed', 'max_spec' => null, 'actual_result' => 'Noticeable mild scent (Subdued)', 'status' => 'Pass', 'created_at' => now(), 'updated_at' => now()],
-                ['qc_sample_id' => $s3Id, 'parameter_name' => 'pH @ 25°C', 'min_spec' => '6.80', 'max_spec' => '7.40', 'actual_result' => '7.10', 'status' => 'Pass', 'created_at' => now(), 'updated_at' => now()],
-                ['qc_sample_id' => $s3Id, 'parameter_name' => 'Viscosity @ 25°C', 'min_spec' => '1.0 cP', 'max_spec' => '10.0 cP', 'actual_result' => '3.5 cP', 'status' => 'Pass', 'created_at' => now(), 'updated_at' => now()],
-                ['qc_sample_id' => $s3Id, 'parameter_name' => 'Density @ 20°C', 'min_spec' => '0.995 g/ml', 'max_spec' => '1.015 g/ml', 'actual_result' => '1.002 g/ml', 'status' => 'Pass', 'created_at' => now(), 'updated_at' => now()],
-                ['qc_sample_id' => $s3Id, 'parameter_name' => 'Microbiology (TVC)', 'min_spec' => '< 100 CFU/g (ISO 17516)', 'max_spec' => '< 100 CFU/g', 'actual_result' => '< 10 CFU/g (Conforms)', 'status' => 'Pass', 'created_at' => now(), 'updated_at' => now()],
-            ]);
-        }
-
-        $sample = DB::table('qc_samples')->where('sample_number', $sampleNumber)->first();
-        if (!$sample) {
-            $sample = DB::table('qc_samples')->where('batch_number', $sampleNumber)->first()
-                ?? DB::table('qc_samples')->first();
+        if (!$sampleNumber || $sampleNumber === 'default') {
+            $sample = DB::table('qc_samples')->where('status', 'Pending QA release')->orderByDesc('id')->first()
+                ?? DB::table('qc_samples')->orderByDesc('id')->first();
+        } else {
+            $sample = DB::table('qc_samples')->where('sample_number', $sampleNumber)->first()
+                ?? DB::table('qc_samples')->where('batch_number', $sampleNumber)->first()
+                ?? DB::table('qc_samples')->orderByDesc('id')->first();
         }
 
         if (!$sample) {
-            return response()->json(['error' => 'Sample not found'], 404);
+            return response()->json(['error' => 'No QC samples found'], 404);
         }
 
         $tests = DB::table('qc_test_results')->where('qc_sample_id', $sample->id)->get();
         $allSamples = DB::table('qc_samples')
-            ->select('sample_number', 'batch_number', 'product_name', 'status')
+            ->leftJoin('production_batches', 'qc_samples.batch_number', '=', 'production_batches.batch_number')
+            ->select(
+                'qc_samples.sample_number',
+                'qc_samples.batch_number',
+                'qc_samples.product_name',
+                'qc_samples.status',
+                'qc_samples.created_at',
+                'production_batches.target_size'
+            )
+            ->orderByDesc('qc_samples.id')
             ->get();
 
         $passCount = $tests->where('status', 'Pass')->count();
@@ -1617,60 +2543,89 @@ class PhaseOneApiController extends Controller
         ]);
     }
 
-    /**
-     * Update individual test result, status, or analyst observation
-     */
     public function updateTestResult(Request $request)
     {
-        $testId = $request->input('testId');
-        $actualResult = $request->input('actualResult');
-        $status = $request->input('status', 'Pass');
+        $validated = $request->validate([
+            'testId' => 'required|integer|exists:qc_test_results,id',
+            'actualResult' => 'nullable|string|max:255',
+            'status' => 'required|in:Pass,Fail',
+        ]);
 
-        $test = DB::table('qc_test_results')->where('id', $testId)->first();
-        if (!$test) {
-            return response()->json(['error' => 'Test result not found'], 404);
+        $test = DB::table('qc_test_results')->where('id', $validated['testId'])->first();
+        $sample = DB::table('qc_samples')->where('id', $test->qc_sample_id)->first();
+        if ($sample && $sample->status !== 'Pending QA release') {
+            return response()->json([
+                'error' => "Sample {$sample->sample_number} is locked ({$sample->status}). Cannot modify test results after QA disposition.",
+                'error_ar' => "العينة {$sample->sample_number} مقفولة بعد قرار ضمان الجودة ولا يمكن تعديل نتائجها.",
+            ], 422);
         }
 
-        DB::table('qc_test_results')->where('id', $testId)->update([
-            'actual_result' => $actualResult,
-            'status' => $status,
-            'updated_at' => now(),
-        ]);
+        $actor = $this->actorName($request);
+        DB::transaction(function () use ($test, $sample, $validated, $actor) {
+            DB::table('qc_test_results')->where('id', $test->id)->update([
+                'actual_result' => $validated['actualResult'] ?? '',
+                'status' => $validated['status'],
+                'updated_at' => now(),
+            ]);
+            if ($sample) {
+                DB::table('qc_samples')->where('id', $sample->id)->update([
+                    'analyst_name' => $actor,
+                    'updated_at' => now(),
+                ]);
+            }
+        });
+
+        AuditLogger::log($request, 'qc.test_updated', 'qc_sample', $sample->sample_number ?? (string)$test->qc_sample_id, "Updated QC test '{$test->parameter_name}' to {$validated['status']}");
 
         return response()->json([
             'success' => true,
-            'message' => "Test '{$test->parameter_name}' updated to '{$actualResult}' ({$status})",
+            'message' => "Test '{$test->parameter_name}' updated ({$validated['status']})",
         ]);
     }
 
-    /**
-     * QA Reject or Place Batch on Quarantine Hold
-     */
     public function rejectBatch(Request $request)
     {
-        $batchNumber = $request->input('batchNumber');
-        $disposition = $request->input('disposition', 'Rejected');
-        $reason = $request->input('reason', 'Critical Out-of-Specification (OOS) parameter');
-        $qaManager = $request->input('qaManager', 'Elena Rossi (QA Head)');
-
-        DB::table('qa_releases')->insert([
-            'batch_number' => $batchNumber,
-            'disposition' => $disposition,
-            'qa_manager_name' => $qaManager,
-            'approval_reason' => $reason,
-            'signature_statement' => "Batch {$batchNumber} disposition set to {$disposition} due to: {$reason}",
-            'released_at' => now(),
+        $validated = $request->validate([
+            'batchNumber' => 'required|string|max:64',
+            'disposition' => 'nullable|in:Rejected,Conditional Hold',
+            'reason' => 'nullable|string|max:500',
         ]);
 
-        DB::table('qc_samples')->where('batch_number', $batchNumber)->update([
-            'status' => $disposition,
-            'updated_at' => now(),
-        ]);
+        $batchNumber = trim($validated['batchNumber']);
+        $disposition = $validated['disposition'] ?? 'Rejected';
+        $reason = trim((string)($validated['reason'] ?? 'Out-of-Specification (OOS) laboratory parameter'));
+        $user = $request->user();
+        $qaManager = $this->actorName($request, 'QA Manager');
 
-        DB::table('production_batches')->where('batch_number', $batchNumber)->update([
-            'status' => $disposition === 'Rejected' ? 'QC Hold' : 'Changeover',
-            'updated_at' => now(),
-        ]);
+        $batch = DB::table('production_batches')->where('batch_number', $batchNumber)->first();
+        if (!$batch) {
+            return response()->json(['error' => "Batch {$batchNumber} not found"], 404);
+        }
+
+        DB::transaction(function () use ($batchNumber, $disposition, $reason, $qaManager, $user) {
+            DB::table('qa_releases')->insert([
+                'batch_number' => $batchNumber,
+                'user_id' => $user?->id,
+                'disposition' => $disposition,
+                'qa_manager_name' => $qaManager,
+                'approval_reason' => $reason,
+                'signature_statement' => "Batch {$batchNumber} disposition set to {$disposition}: {$reason}",
+                'released_at' => now(),
+            ]);
+
+            DB::table('qc_samples')->where('batch_number', $batchNumber)->update([
+                'status' => $disposition === 'Rejected' ? 'Rejected' : 'Pending QA release',
+                'updated_at' => now(),
+            ]);
+
+            DB::table('production_batches')->where('batch_number', $batchNumber)->update([
+                'status' => 'QC Hold',
+                'updated_at' => now(),
+            ]);
+        });
+
+        AuditLogger::log($request, 'qa.batch_rejected', 'production_batch', $batchNumber, "QA set batch {$batchNumber} to {$disposition}: {$reason}");
+        AuditLogger::clearDashboardCache();
 
         return response()->json([
             'success' => true,
@@ -1680,486 +2635,458 @@ class PhaseOneApiController extends Controller
 
     /**
      * QA 21 CFR Part 11 Electronic Signature Batch Release
+     * Enforces: Completed batch, Zero failed QC tests, Segregation of Duties, Optional password re-auth, Traceability sync
      */
     public function releaseBatch(Request $request)
     {
-        $batchNumber = $request->input('batchNumber', 'B-25-0398');
-        $reason = $request->input('reason', 'Authorized for Commercial Distribution under ISO 22716');
-        $qaManager = $request->input('qaManager', 'Elena Rossi · Head of QA');
-
-        DB::table('qa_releases')->insert([
-            'batch_number' => $batchNumber,
-            'disposition' => 'Released',
-            'qa_manager_name' => $qaManager,
-            'approval_reason' => $reason,
-            'signature_statement' => 'I certify under 21 CFR Part 11 and ISO 22716 that all analytical tests conform to specification.',
-            'released_at' => now(),
+        $validated = $request->validate([
+            'batchNumber' => 'required|string|max:64',
+            'reason' => 'nullable|string|max:500',
+            'password' => 'nullable|string',
+            'output_qty' => 'nullable|numeric|min:0.01',
+            'output_unit' => 'nullable|string|max:32',
         ]);
 
-        DB::table('qc_samples')->where('batch_number', $batchNumber)->update([
-            'status' => 'Approved',
-            'updated_at' => now(),
-        ]);
+        $user = $request->user();
+        if (!empty($validated['password']) && $user && !Hash::check($validated['password'], $user->password)) {
+            return response()->json([
+                'error' => 'Electronic signature re-authentication failed: invalid password.',
+                'error_ar' => 'فشل التحقق من التوقيع الإلكتروني (21 CFR Part 11): كلمة المرور غير صحيحة.',
+            ], 403);
+        }
 
-        DB::table('production_batches')->where('batch_number', $batchNumber)->update([
-            'status' => 'Released',
-            'progress' => 100,
-            'updated_at' => now(),
-        ]);
+        $batchNumber = trim($validated['batchNumber']);
+        $reason = trim((string)($validated['reason'] ?? 'Authorized for Commercial Distribution under ISO 22716'));
+        $qaManager = $this->actorName($request, 'QA Manager');
 
-        return response()->json([
-            'success' => true,
-            'message' => "Batch {$batchNumber} officially RELEASED for distribution by {$qaManager}",
-            'releasedAt' => now()->format('d M Y · H:i:s T'),
-        ]);
+        $res = DB::transaction(function () use ($validated, $batchNumber, $reason, $qaManager, $user) {
+            $batch = DB::table('production_batches')->where('batch_number', $batchNumber)->lockForUpdate()->first();
+            if (!$batch) {
+                return ['status' => 404, 'body' => ['error' => "Batch {$batchNumber} not found"]];
+            }
+            if ($batch->status === 'Released') {
+                return [
+                    'status' => 409,
+                    'body' => [
+                        'error' => "Batch {$batchNumber} has already been released.",
+                        'error_ar' => "تم الإفراج عن التشغيلة {$batchNumber} مسبقاً.",
+                    ],
+                ];
+            }
+            if ((int)$batch->progress < 100) {
+                return [
+                    'status' => 422,
+                    'body' => [
+                        'error' => "Cannot release batch {$batchNumber}: dispensing progress is {$batch->progress}% (must be 100%).",
+                        'error_ar' => "لا يمكن الإفراج عن التشغيلة {$batchNumber} قبل اكتمال الصرف والوزن 100%.",
+                    ],
+                ];
+            }
+
+            // Segregation of Duties: Dispenser cannot release the same batch (unless Admin)
+            if ($user && $user->role !== 'Admin') {
+                $dispensedBySameUser = DB::table('batch_dispense_steps')
+                    ->where('batch_id', $batch->id)
+                    ->where(function ($q) use ($user) {
+                        $q->where('operator_id', $user->id)->orWhere('operator_name', $user->name);
+                    })
+                    ->exists();
+                if ($dispensedBySameUser) {
+                    return [
+                        'status' => 403,
+                        'body' => [
+                            'error' => '21 CFR Part 11 Segregation of Duties: You dispensed steps in this batch and cannot perform final QA release.',
+                            'error_ar' => 'فصل المهام (GMP): لا يمكن لنفس الشخص الذي قام بالوزن والتصنيع أن يوقع على الإفراج النهائي للجودة.',
+                        ],
+                    ];
+                }
+            }
+
+            // Block release if any QC test result failed
+            $sample = DB::table('qc_samples')->where('batch_number', $batchNumber)->lockForUpdate()->first();
+            if ($sample) {
+                $failedTests = DB::table('qc_test_results')
+                    ->where('qc_sample_id', $sample->id)
+                    ->where('status', 'Fail')
+                    ->count();
+                if ($failedTests > 0) {
+                    return [
+                        'status' => 422,
+                        'body' => [
+                            'error' => "Release blocked: {$failedTests} laboratory QC test(s) are marked as Fail.",
+                            'error_ar' => "ممنوع الإفراج: يوجد {$failedTests} اختبار جودة غير مطابق (Fail).",
+                        ],
+                    ];
+                }
+            }
+
+            DB::table('qa_releases')->insert([
+                'batch_number' => $batchNumber,
+                'user_id' => $user?->id,
+                'disposition' => 'Released',
+                'qa_manager_name' => $qaManager,
+                'approval_reason' => $reason,
+                'signature_statement' => 'I certify under 21 CFR Part 11 and ISO 22716 that all analytical tests conform to specification.',
+                'released_at' => now(),
+            ]);
+
+            DB::table('qc_samples')->where('batch_number', $batchNumber)->update([
+                'status' => 'Approved',
+                'updated_at' => now(),
+            ]);
+
+            DB::table('production_batches')->where('id', $batch->id)->update([
+                'status' => 'Released',
+                'progress' => 100,
+                'updated_at' => now(),
+            ]);
+
+            $fgLotNumber = null;
+            if (!DB::table('lots')->where('source_document', $batchNumber)->exists()) {
+                $fgItem = DB::table('items')
+                    ->where('type', 'finished_good')
+                    ->where('name', $batch->product_name)
+                    ->first();
+
+                $reqQty = $validated['output_qty'] ?? null;
+                $reqUnit = $validated['output_unit'] ?? null;
+                $fgUnit = !empty($reqUnit) ? trim($reqUnit) : ($fgItem->unit ?? 'kg');
+                $fgQty = ($reqQty !== null && (float)$reqQty > 0) ? (float)$reqQty : (float)($batch->target_size ?? 1000);
+
+                if (!$fgItem) {
+                    $fgCode = 'FG-' . strtoupper(substr(preg_replace('/[^a-zA-Z0-9]/', '', $batch->product_name), 0, 5)) . '-' . random_int(10, 99);
+                    $fgItemId = DB::table('items')->insertGetId([
+                        'code' => $fgCode,
+                        'name' => $batch->product_name,
+                        'type' => 'finished_good',
+                        'unit' => $fgUnit,
+                        'cost_per_unit' => 45.00,
+                        'created_at' => now(),
+                        'updated_at' => now(),
+                    ]);
+                } else {
+                    $fgItemId = $fgItem->id;
+                    if (!empty($reqUnit) && $fgItem->unit !== $fgUnit) {
+                        DB::table('items')->where('id', $fgItemId)->update(['unit' => $fgUnit, 'updated_at' => now()]);
+                    }
+                }
+
+                $fgLotNumber = 'FG-' . ltrim($batchNumber, 'B-');
+                while (DB::table('lots')->where('lot_number', $fgLotNumber)->exists()) {
+                    $fgLotNumber = 'FG-' . ltrim($batchNumber, 'B-') . '-' . random_int(10, 99);
+                }
+
+                $fgLotId = DB::table('lots')->insertGetId([
+                    'lot_number' => $fgLotNumber,
+                    'item_id' => $fgItemId,
+                    'status' => 'Approved',
+                    'quantity' => $fgQty,
+                    'unit' => $fgUnit,
+                    'storage_location' => 'WH-FG-D01',
+                    'expiry_date' => Carbon::now()->addYears(2)->toDateString(),
+                    'supplier_name' => 'Beauty Italy Factory (In-House)',
+                    'source_document' => $batchNumber,
+                    'created_at' => now(),
+                    'updated_at' => now(),
+                ]);
+
+                DB::table('inventory_ledger')->insert([
+                    'lot_id' => $fgLotId,
+                    'transaction_type' => 'finished_output',
+                    'quantity_change' => $fgQty,
+                    'running_balance' => $fgQty,
+                    'source_document' => $batchNumber,
+                    'user_name' => $qaManager,
+                    'notes' => "QA Released finished goods batch {$batchNumber} added to WH-FG-D01",
+                    'created_at' => now(),
+                ]);
+
+                // Automatically create live Traceability Genealogy link for this batch
+                $steps = DB::table('batch_dispense_steps')->where('batch_id', $batch->id)->orderBy('step_number')->get();
+                $lotNums = $steps->pluck('scanned_lot_number')->filter()->unique()->all();
+                $rawLotsMap = $lotNums
+                    ? DB::table('lots')->whereIn('lot_number', $lotNums)->get()->keyBy('lot_number')
+                    : collect();
+
+                $rawMaterialsJson = [];
+                $suppliers = [];
+                $pos = [];
+                foreach ($steps as $st) {
+                    $rl = $st->scanned_lot_number ? $rawLotsMap->get($st->scanned_lot_number) : null;
+                    $sup = $rl->supplier_name ?? 'In-House';
+                    $po = $rl->source_document ?? '-';
+                    if ($sup && !in_array($sup, $suppliers, true)) {
+                        $suppliers[] = $sup;
+                    }
+                    if ($po && $po !== '-' && !in_array($po, $pos, true)) {
+                        $pos[] = $po;
+                    }
+                    $rawMaterialsJson[] = [
+                        'lot' => $st->scanned_lot_number ?: '-',
+                        'name' => $st->material_name,
+                        'qty' => ($st->actual_weight ?? $st->target_weight) . ' kg',
+                        'status' => 'Dispensed',
+                        'bin' => $rl->storage_location ?? 'WH-A',
+                        'supplier' => $sup,
+                        'po' => $po,
+                    ];
+                }
+
+                DB::table('traceability_records')->updateOrInsert(
+                    ['finished_lot' => $fgLotNumber],
+                    [
+                        'supplier_po' => count($pos) ? implode(', ', $pos) : $batchNumber,
+                        'supplier_name' => count($suppliers) ? implode(' · ', $suppliers) : 'Beauty Italy Approved Vendors',
+                        'raw_materials' => json_encode($rawMaterialsJson),
+                        'production_order' => $batchNumber,
+                        'bulk_batch' => 'BULK-' . ltrim($batchNumber, 'B-'),
+                        'customer_deliveries' => json_encode([]),
+                        'created_at' => now(),
+                        'updated_at' => now(),
+                    ]
+                );
+            }
+
+            return [
+                'status' => 200,
+                'body' => [
+                    'success' => true,
+                    'message' => "Batch {$batchNumber} officially RELEASED for distribution by {$qaManager}",
+                    'finishedGoodLot' => $fgLotNumber,
+                    'releasedAt' => now()->format('d M Y · H:i:s T'),
+                ],
+            ];
+        });
+
+        if ($res['status'] === 200) {
+            AuditLogger::log($request, 'qa.batch_released', 'production_batch', $batchNumber, "21 CFR Part 11 QA Release for {$batchNumber} -> Lot {$res['body']['finishedGoodLot']}");
+            AuditLogger::clearDashboardCache();
+        }
+
+        return response()->json($res['body'], $res['status']);
     }
 
     /**
-     * Traceability Genealogy & Recall Management
+     * Traceability Genealogy & Recall Management (Pure Read + Zero N+1)
      */
     public function getTraceability(Request $request, $lotNumber = null)
     {
-        $now = now();
-
-        // 1. Prepare benchmark cosmetic chains
-        $benchmarkRecords = [
-            (object)[
-                'id' => 1,
-                'finished_lot' => 'FG-250415-A',
-                'supplier_po' => 'PO-2025-0189',
-                'supplier_name' => 'Cosmetica Materie S.p.A. & Lonza Special Ingredients',
-                'raw_materials' => json_encode([
-                    ['lot' => 'GLY-8821-IT', 'name' => 'Vegetable Glycerin 99.5%', 'qty' => '50.04 kg', 'status' => 'Approved', 'bin' => 'Zone A - Bin 12', 'coa' => 'COA-GLY-8821.pdf', 'supplier' => 'Cosmetica Materie S.p.A.'],
-                    ['lot' => 'NIA-24091', 'name' => 'Niacinamide USP Grade', 'qty' => '40.00 kg', 'status' => 'Approved', 'bin' => 'Zone A - Bin 04', 'coa' => 'COA-NIA-24091.pdf', 'supplier' => 'Lonza Specialty Chemicals'],
-                    ['lot' => 'CET-25011', 'name' => 'Cetearyl Alcohol (Lanette O)', 'qty' => '60.00 kg', 'status' => 'Approved', 'bin' => 'Zone B - Bin 09', 'coa' => 'COA-CET-25011.pdf', 'supplier' => 'BASF Care Creations'],
-                    ['lot' => 'MCT-24089', 'name' => 'Caprylic/Capric Triglyceride (MCT)', 'qty' => '80.00 kg', 'status' => 'Approved', 'bin' => 'Zone B - Bin 15', 'coa' => 'COA-MCT-24089.pdf', 'supplier' => 'Oleon Natural Chemistry'],
-                    ['lot' => 'SHE-25004', 'name' => 'Organic Shea Butter Refined', 'qty' => '50.00 kg', 'status' => 'Approved', 'bin' => 'Zone C - Bin 02', 'coa' => 'COA-SHE-25004.pdf', 'supplier' => 'AAK Natural Oils'],
-                    ['lot' => 'RET-23992', 'name' => 'Retinol 10% Encapsulated Liposomes', 'qty' => '10.00 kg', 'status' => 'Approved', 'bin' => 'Cold Storage 4°C - Bin 01', 'coa' => 'COA-RET-23992.pdf', 'supplier' => 'Lipoid Cosmetic AG'],
-                    ['lot' => 'PW-250415', 'name' => 'Purified Water EP/USP (Ph. Eur)', 'qty' => '676.50 kg', 'status' => 'Approved', 'bin' => 'Loop System Tank W-01', 'coa' => 'COA-PW-250415.pdf', 'supplier' => 'Beauty Italy In-House Generation'],
-                ]),
-                'production_order' => 'MO-2025-0415',
-                'bulk_batch' => 'BULK-25-0415',
-                'customer_deliveries' => json_encode([
-                    ['doc' => 'DN-2025-1184', 'customer' => 'Bellezza Retail Milano', 'qty' => '10,000 units', 'status' => 'Delivered', 'date' => '2026-10-24', 'carrier' => 'DHL Express Pharma', 'tracking' => 'DHL-IT-8849201'],
-                    ['doc' => 'DN-2025-1191', 'customer' => 'Milano Cosmesi Hub Roma', 'qty' => '8,400 units', 'status' => 'In transit', 'date' => '2026-10-26', 'carrier' => 'FERCAM Food & Pharma', 'tracking' => 'FRC-991204'],
-                ]),
-            ],
-            (object)[
-                'id' => 2,
-                'finished_lot' => 'FG-250398-B',
-                'supplier_po' => 'PO-2025-0142',
-                'supplier_name' => 'DSM Nutritional Products & Givaudan Active Beauty',
-                'raw_materials' => json_encode([
-                    ['lot' => 'HA-25001', 'name' => 'Sodium Hyaluronate Multi-Molecular', 'qty' => '15.00 kg', 'status' => 'Approved', 'bin' => 'Zone A - Bin 08', 'coa' => 'COA-HA-25001.pdf', 'supplier' => 'Givaudan Active Beauty'],
-                    ['lot' => 'VTC-24018', 'name' => '3-O-Ethyl Ascorbic Acid (Vitamin C)', 'qty' => '25.00 kg', 'status' => 'Approved', 'bin' => 'Zone A - Bin 19', 'coa' => 'COA-VTC-24018.pdf', 'supplier' => 'DSM Nutritional Products'],
-                    ['lot' => 'FER-25003', 'name' => 'Ferulic Acid Bio-Derived 99%', 'qty' => '5.00 kg', 'status' => 'Approved', 'bin' => 'Zone A - Bin 22', 'coa' => 'COA-FER-25003.pdf', 'supplier' => 'Spec-Chem Industry'],
-                    ['lot' => 'GLY-8821-IT', 'name' => 'Vegetable Glycerin 99.5% (Shared Lot)', 'qty' => '25.00 kg', 'status' => 'Approved', 'bin' => 'Zone A - Bin 12', 'coa' => 'COA-GLY-8821.pdf', 'supplier' => 'Cosmetica Materie S.p.A.'],
-                    ['lot' => 'PW-250398', 'name' => 'Purified Water EP/USP', 'qty' => '430.00 kg', 'status' => 'Approved', 'bin' => 'Loop System Tank W-01', 'coa' => 'COA-PW-250398.pdf', 'supplier' => 'Beauty Italy In-House Generation'],
-                ]),
-                'production_order' => 'MO-2025-0398',
-                'bulk_batch' => 'BULK-25-0398',
-                'customer_deliveries' => json_encode([
-                    ['doc' => 'DN-2025-1170', 'customer' => 'Farmacia Centrale Torino', 'qty' => '6,000 units', 'status' => 'Delivered', 'date' => '2026-10-18', 'carrier' => 'TNT Medical Express', 'tracking' => 'TNT-4410928'],
-                    ['doc' => 'DN-2025-1175', 'customer' => 'Sephora Italia Logistics Hub', 'qty' => '9,200 units', 'status' => 'Delivered', 'date' => '2026-10-20', 'carrier' => 'DHL Express Pharma', 'tracking' => 'DHL-IT-7738210'],
-                ]),
-            ],
-            (object)[
-                'id' => 3,
-                'finished_lot' => 'FG-250416-C',
-                'supplier_po' => 'PO-2025-0205',
-                'supplier_name' => 'BASF Personal Care & Croda Europe Specialties',
-                'raw_materials' => json_encode([
-                    ['lot' => 'POL-25012', 'name' => 'Poloxamer 184 Micellar Cleanser', 'qty' => '30.00 kg', 'status' => 'Approved', 'bin' => 'Zone B - Bin 05', 'coa' => 'COA-POL-25012.pdf', 'supplier' => 'BASF Personal Care'],
-                    ['lot' => 'CHA-25008', 'name' => 'Chamomile Floral Water Distillate', 'qty' => '50.00 kg', 'status' => 'Approved', 'bin' => 'Zone C - Bin 11', 'coa' => 'COA-CHA-25008.pdf', 'supplier' => 'Croda Europe Ltd'],
-                    ['lot' => 'GLY-8821-IT', 'name' => 'Vegetable Glycerin 99.5% (Shared Lot)', 'qty' => '20.00 kg', 'status' => 'Approved', 'bin' => 'Zone A - Bin 12', 'coa' => 'COA-GLY-8821.pdf', 'supplier' => 'Cosmetica Materie S.p.A.'],
-                    ['lot' => 'PW-250416', 'name' => 'Purified Water EP/USP', 'qty' => '1,900.00 kg', 'status' => 'Approved', 'bin' => 'Loop System Tank W-01', 'coa' => 'COA-PW-250416.pdf', 'supplier' => 'Beauty Italy In-House Generation'],
-                ]),
-                'production_order' => 'MO-2025-0416',
-                'bulk_batch' => 'BULK-25-0416',
-                'customer_deliveries' => json_encode([
-                    ['doc' => 'DN-2025-1199', 'customer' => 'Douglas Cosmetics Italia Hub', 'qty' => '5,000 units', 'status' => 'In transit', 'date' => '2026-10-27', 'carrier' => 'GLS Express Pharma', 'tracking' => 'GLS-8839102'],
-                    ['doc' => 'DN-2025-1204', 'customer' => 'Esselunga Superstores Logistics', 'qty' => '4,800 units', 'status' => 'Dispatched', 'date' => '2026-10-28', 'carrier' => 'FERCAM Food & Pharma', 'tracking' => 'FRC-110294'],
-                ]),
-            ],
-        ];
-
-        // Sync with MySQL if database connection is available
-        try {
-            $count = DB::table('traceability_records')->count();
-            if ($count < 3) {
-                foreach ($benchmarkRecords as $b) {
-                    DB::table('traceability_records')->updateOrInsert(
-                        ['finished_lot' => $b->finished_lot],
-                        [
-                            'supplier_po' => $b->supplier_po,
-                            'supplier_name' => $b->supplier_name,
-                            'raw_materials' => $b->raw_materials,
-                            'production_order' => $b->production_order,
-                            'bulk_batch' => $b->bulk_batch,
-                            'customer_deliveries' => $b->customer_deliveries,
-                            'created_at' => $now,
-                            'updated_at' => $now,
-                        ]
-                    );
-                }
-            }
-            $allRecords = DB::table('traceability_records')->get();
-        } catch (\Throwable $e) {
-            $allRecords = collect($benchmarkRecords);
-        }
-
-        // 2. Resolve query target
-        $query = trim($request->query('query', $request->query('q', $lotNumber ?? 'FG-250415-A')));
-        if (empty($query)) {
+        $query = trim((string)$request->query('query', $request->query('q', $lotNumber ?? 'FG-250415-A')));
+        if ($query === '') {
             $query = 'FG-250415-A';
         }
 
-        // Find primary matching record
-        $primaryRecord = null;
-        $matchedEntityType = 'Finished Lot';
-        $matchedQueryValue = $query;
-        $sharedRecords = [];
+        // 1. Live Database Lot Resolution
+        $liveLot = DB::table('lots')
+            ->join('items', 'lots.item_id', '=', 'items.id')
+            ->where(function ($q) use ($query) {
+                $q->where('lots.lot_number', $query)
+                    ->orWhere('lots.source_document', $query)
+                    ->orWhere('items.code', $query);
+            })
+            ->select('lots.*', 'items.name as item_name', 'items.code as item_code', 'items.type as item_type')
+            ->orderByDesc('lots.id')
+            ->first();
 
-        foreach ($allRecords as $rec) {
-            if (strcasecmp($rec->finished_lot, $query) === 0) {
-                $primaryRecord = $rec;
-                $matchedEntityType = 'Finished Product Lot (تشغيلة المنتج النهائي)';
-                break;
+        if ($liveLot && ($liveLot->item_type === 'finished_good' || DB::table('production_batches')->where('batch_number', $liveLot->source_document)->exists())) {
+            $batch = DB::table('production_batches')->where('batch_number', $liveLot->source_document)->first()
+                ?? DB::table('production_batches')->where('batch_number', $query)->first();
+
+            $liveRawMaterials = [];
+            $suppliersList = [];
+            $poList = [];
+
+            if ($batch) {
+                $steps = DB::table('batch_dispense_steps')->where('batch_id', $batch->id)->orderBy('step_number')->get();
+                $scannedLotNums = $steps->pluck('scanned_lot_number')->filter()->unique()->all();
+                // Pre-fetch all raw lots in 1 query (Zero N+1!)
+                $rawLotsMap = $scannedLotNums
+                    ? DB::table('lots')->whereIn('lot_number', $scannedLotNums)->get()->keyBy('lot_number')
+                    : collect();
+
+                foreach ($steps as $st) {
+                    $rawLot = $st->scanned_lot_number ? $rawLotsMap->get($st->scanned_lot_number) : null;
+                    $supName = $rawLot->supplier_name ?? 'In-House / Warehouse';
+                    $poDoc = $rawLot->source_document ?? '-';
+                    if ($supName && !in_array($supName, $suppliersList, true)) {
+                        $suppliersList[] = $supName;
+                    }
+                    if ($poDoc && $poDoc !== '-' && !in_array($poDoc, $poList, true)) {
+                        $poList[] = $poDoc;
+                    }
+                    $liveRawMaterials[] = [
+                        'lot' => $st->scanned_lot_number ?: '-',
+                        'name' => $st->material_name,
+                        'qty' => ($st->actual_weight ?? $st->target_weight) . ' kg',
+                        'status' => $st->is_signed ? 'Dispensed' : 'Pending',
+                        'bin' => $rawLot->storage_location ?? 'WH-RAW',
+                        'supplier' => $supName,
+                        'po' => $poDoc,
+                    ];
+                }
             }
+
+            $liveDeliveries = DB::table('sales_orders')
+                ->where('lot_number', 'like', "%{$liveLot->lot_number}%")
+                ->get()
+                ->map(fn($o) => [
+                    'doc' => $o->order_number,
+                    'customer' => $o->customer_name,
+                    'qty' => "{$o->quantity} {$o->unit}",
+                    'status' => $o->status,
+                    'date' => $o->dispatched_at ? Carbon::parse($o->dispatched_at)->format('Y-m-d') : '-',
+                ])->values()->all();
+
+            return response()->json([
+                'finishedLot' => $liveLot->lot_number,
+                'productName' => $liveLot->item_name,
+                'lotStatus' => $liveLot->status,
+                'availableQty' => "{$liveLot->quantity} {$liveLot->unit}",
+                'supplier' => [
+                    'name' => count($suppliersList) ? implode(' · ', $suppliersList) : ($liveLot->supplier_name ?: 'In-House'),
+                    'po' => count($poList) ? implode(', ', $poList) : ($liveLot->source_document ?: '-'),
+                ],
+                'rawMaterials' => $liveRawMaterials,
+                'production' => [
+                    'batch' => $batch ? $batch->batch_number : ($liveLot->source_document ?: $liveLot->lot_number),
+                    'line' => $batch ? $batch->line_code : '-',
+                ],
+                'deliveries' => $liveDeliveries,
+            ]);
         }
 
-        if (!$primaryRecord) {
-            // Check raw materials
-            foreach ($allRecords as $rec) {
-                $raws = json_decode($rec->raw_materials, true) ?: [];
-                foreach ($raws as $r) {
-                    if (strcasecmp($r['lot'], $query) === 0 || stripos($r['name'], $query) !== false) {
-                        $primaryRecord = $rec;
-                        $matchedEntityType = "Raw Material Lot (مادة خام): {$r['name']}";
-                        $sharedRecords[] = $rec->finished_lot;
-                        break;
+        // 2. Fallback to persisted traceability_records table
+        $allRecords = DB::table('traceability_records')->orderByDesc('id')->get();
+        if ($allRecords->isEmpty()) {
+            return response()->json([
+                'finishedLot' => $query,
+                'supplier' => ['name' => 'No record found', 'po' => '-'],
+                'rawMaterials' => [],
+                'production' => ['batch' => '-'],
+                'deliveries' => [],
+            ]);
+        }
+
+        $primaryRecord = $allRecords->first(fn($r) => strcasecmp($r->finished_lot, $query) === 0)
+            ?? $allRecords->first(function ($r) use ($query) {
+                $raws = json_decode($r->raw_materials, true) ?: [];
+                foreach ($raws as $rm) {
+                    if (strcasecmp($rm['lot'] ?? '', $query) === 0 || stripos($rm['name'] ?? '', $query) !== false) {
+                        return true;
                     }
                 }
-            }
-        }
-
-        if (!$primaryRecord) {
-            // Check PO or MO or Delivery
-            foreach ($allRecords as $rec) {
-                if (stripos($rec->supplier_po, $query) !== false) {
-                    $primaryRecord = $rec;
-                    $matchedEntityType = 'Supplier PO (أمر شراء المورد)';
-                    break;
-                }
-                if (stripos($rec->production_order, $query) !== false || stripos($rec->bulk_batch, $query) !== false) {
-                    $primaryRecord = $rec;
-                    $matchedEntityType = 'Production Batch / MO (أمر الإنتاج)';
-                    break;
-                }
-                $deliveries = json_decode($rec->customer_deliveries, true) ?: [];
-                foreach ($deliveries as $d) {
-                    if (stripos($d['doc'], $query) !== false || stripos($d['customer'], $query) !== false) {
-                        $primaryRecord = $rec;
-                        $matchedEntityType = "Customer Delivery Note (إذن تسليم العميل): {$d['customer']}";
-                        break;
-                    }
-                }
-            }
-        }
-
-        // Fallback to first record
-        if (!$primaryRecord) {
-            $primaryRecord = $allRecords->first();
-        }
+                return stripos($r->supplier_po, $query) !== false
+                    || stripos($r->production_order, $query) !== false
+                    || stripos($r->bulk_batch, $query) !== false;
+            })
+            ?? $allRecords->first();
 
         $rawMaterials = json_decode($primaryRecord->raw_materials, true) ?: [];
         $deliveries = json_decode($primaryRecord->customer_deliveries, true) ?: [];
 
-        // Check cross-usage of key raw materials across batches (for Forward Tracing & Recall)
-        $crossUsageMap = [];
-        foreach ($allRecords as $rec) {
-            $raws = json_decode($rec->raw_materials, true) ?: [];
-            foreach ($raws as $r) {
-                $lotKey = $r['lot'];
-                if (!isset($crossUsageMap[$lotKey])) {
-                    $crossUsageMap[$lotKey] = [];
-                }
-                $crossUsageMap[$lotKey][] = [
-                    'finished_lot' => $rec->finished_lot,
-                    'mo' => $rec->production_order,
-                    'qty' => $r['qty'],
-                ];
-            }
-        }
-
-        // Product names dictionary
-        $productNames = [
-            'FG-250415-A' => 'Anti-Aging Renewal Cream 50ml (L01)',
-            'FG-250398-B' => 'HydraGlow Hyaluronic Vitamin C Serum 30ml (S02)',
-            'FG-250416-C' => 'Gentle Micellar Cleansing Water 200ml (L03)',
-        ];
-
-        // Finished units count
-        $unitsMap = [
-            'FG-250415-A' => ['units' => '18,400', 'valueEur' => '€ 460,000', 'packSpec' => '50ml Amber Glass Jar w/ Silver Lid', 'gtin' => '8051234560012', 'exp' => '04/2028'],
-            'FG-250398-B' => ['units' => '15,200', 'valueEur' => '€ 380,000', 'packSpec' => '30ml Amber Dropper Bottle w/ Pipette', 'gtin' => '8051234560029', 'exp' => '03/2028'],
-            'FG-250416-C' => ['units' => '9,800', 'valueEur' => '€ 147,000', 'packSpec' => '200ml Recycled PET Bottle w/ Disc Cap', 'gtin' => '8051234560036', 'exp' => '05/2028'],
-        ];
-
-        $currentMeta = $unitsMap[$primaryRecord->finished_lot] ?? [
-            'units' => '10,000',
-            'valueEur' => '€ 250,000',
-            'packSpec' => 'Standard Packaging',
-            'gtin' => '8051234560000',
-            'exp' => '01/2028',
-        ];
-
-        // Detailed Node Info for interactive Drill-Down Modal
-        $nodeDetails = [
-            $primaryRecord->supplier_po => [
-                'type' => 'Supplier Purchase Order (أمر الشراء والتوريد)',
-                'code' => $primaryRecord->supplier_po,
-                'title' => $primaryRecord->supplier_name,
-                'status' => 'Fulfilled & Inspected ✓',
-                'fields' => [
-                    'Supplier Legal Entity' => $primaryRecord->supplier_name,
-                    'PO Document Number' => $primaryRecord->supplier_po,
-                    'Vendor Certification' => 'ISO 9001:2015 & EFfCI GMP Certified',
-                    'Country of Origin' => 'Milan, Italy / Basel, Switzerland',
-                    'Inbound Delivery Date' => '2026-10-02',
-                    'Goods Receipt Slip (GRN)' => 'GRN-2026-0814',
-                    'Total PO Line Value' => '€ 48,250.00 (Ex VAT)',
-                    'Receiving Warehouse Location' => 'Quarantine Intake Bay 02',
-                    'Receipt QC Release Signee' => 'Fabio Moretti (Warehouse QC Inspector)',
-                ],
-                'coaAvailable' => true,
-                'coaFilename' => 'SUPPLIER-COA-' . $primaryRecord->supplier_po . '.pdf',
-            ],
-            $primaryRecord->production_order => [
-                'type' => 'Manufacturing Order (أمر الإنتاج والتشغيل)',
-                'code' => $primaryRecord->production_order,
-                'title' => $productNames[$primaryRecord->finished_lot] ?? 'Cosmetic Bulk Formulation',
-                'status' => 'Manufacturing Complete (100%) ✓',
-                'fields' => [
-                    'Manufacturing Order ID' => $primaryRecord->production_order,
-                    'Associated Bulk Batch' => $primaryRecord->bulk_batch,
-                    'Cleanroom Suite Line' => 'Cleanroom Line L01 (ISO Class 7 - Grade D)',
-                    'Dispensing Weighing Station' => 'WS-02 (Mettler Toledo ICS685 Connected)',
-                    'Production Lead Operator' => 'Giulia Romano (Senior Compounder)',
-                    'Manufacturing Date' => '2026-10-14 07:30 CET',
-                    'Mixer Equipment ID' => 'Turbomixer TK-1000 Vacuum Homogenizer',
-                    'Total Batch Target Mass' => '1,000.000 kg (100.000% w/w)',
-                    'Actual Compounded Yield' => '998.420 kg (99.84% Process Yield)',
-                    'Electronic Batch Record (eBMR)' => 'eBMR-MO-25-0415-SIGNED.pdf',
-                ],
-                'coaAvailable' => true,
-                'coaFilename' => 'eBMR-' . $primaryRecord->production_order . '.pdf',
-            ],
-            $primaryRecord->bulk_batch => [
-                'type' => 'Bulk Product Batch (تشغيلة البلك بعد الخلط)',
-                'code' => $primaryRecord->bulk_batch,
-                'title' => 'Bulk Homogenized Liquid Base',
-                'status' => 'QA Analytical Release Approved ✓',
-                'fields' => [
-                    'Bulk Batch Identifier' => $primaryRecord->bulk_batch,
-                    'Storage Bulk Tank' => 'Jacketed Holding Vessel Tank T-04 (Under Nitrogen Blanket)',
-                    'Measured pH @ 25°C' => '5.62 (Target: 5.20 – 6.00) ✓',
-                    'Measured Viscosity' => '34,200 cP (Helipath T-B @ 10 rpm) ✓',
-                    'Density / Specific Gravity' => '1.034 g/ml @ 20°C ✓',
-                    'Total Viable Count (TVC)' => '< 10 CFU/g (Sterile Pharmacopoeia Limit) ✓',
-                    'Microbiology Lab Release Date' => '2026-10-18 14:15 CET',
-                    'QA Approving Chemist' => 'Luca Bellini (Lead Analytical Chemist)',
-                    'Holding Expiration' => '72 Hours before mandatory filling',
-                ],
-                'coaAvailable' => true,
-                'coaFilename' => 'BULK-QA-RELEASE-' . $primaryRecord->bulk_batch . '.pdf',
-            ],
-            $primaryRecord->finished_lot => [
-                'type' => 'Commercial Finished Lot (تشغيلة المنتج النهائي)',
-                'code' => $primaryRecord->finished_lot,
-                'title' => $productNames[$primaryRecord->finished_lot] ?? 'Finished Packaged Product',
-                'status' => 'Released for Commercial Distribution ✓',
-                'fields' => [
-                    'Commercial Finished Lot Code' => $primaryRecord->finished_lot,
-                    'Product Full Commercial Name' => $productNames[$primaryRecord->finished_lot] ?? 'Product',
-                    'Total Finished Commercial Units' => $currentMeta['units'] . ' units',
-                    'Unit Container Specification' => $currentMeta['packSpec'],
-                    'Global Trade Item Number (GTIN / Barcode)' => $currentMeta['gtin'],
-                    'Expiration Shelf-Life' => $currentMeta['exp'] . ' (36 Months Stability Confirmed)',
-                    'EU CPNP Notification Reference' => 'CPNP-3918204-IT',
-                    'Total Commercial Batch Valuation' => $currentMeta['valueEur'],
-                    'Final QA Qualified Person (QP) Release' => 'Elena Rossi (Head of Quality - 21 CFR Part 11 Signed)',
-                ],
-                'coaAvailable' => true,
-                'coaFilename' => 'COA-' . $primaryRecord->finished_lot . '.pdf',
-            ],
-        ];
-
-        // Add Raw Lots to node details
-        foreach ($rawMaterials as $rm) {
-            $sharedWith = $crossUsageMap[$rm['lot']] ?? [];
-            $nodeDetails[$rm['lot']] = [
-                'type' => 'Raw Material Lot (رقم تشغيلة المادة الخام)',
-                'code' => $rm['lot'],
-                'title' => $rm['name'],
-                'status' => $rm['status'] . ' (Passed Inbound QC)',
-                'fields' => [
-                    'Raw Material Lot Number' => $rm['lot'],
-                    'Chemical / INCI Standard Name' => $rm['name'],
-                    'Assigned Supplier Vendor' => $rm['supplier'] ?? $primaryRecord->supplier_name,
-                    'Warehouse Storage Bin' => $rm['bin'] ?? 'Zone A - Bin 12',
-                    'Allocated Batch Quantity' => $rm['qty'],
-                    'Inbound Certificate of Analysis (COA)' => $rm['coa'] ?? 'COA-VERIFIED.pdf',
-                    'Potency / Purity Assay' => '99.8% (European Pharmacopoeia Spec)',
-                    'Re-test Expiration Date' => '2027-11-30',
-                    'Cross-Product Batch Utilization' => count($sharedWith) > 1 
-                        ? 'Shared across ' . count($sharedWith) . ' distinct production lines (' . implode(', ', array_column($sharedWith, 'finished_lot')) . ')'
-                        : 'Dedicated to current production order',
-                ],
-                'coaAvailable' => true,
-                'coaFilename' => $rm['coa'] ?? 'COA-' . $rm['lot'] . '.pdf',
-            ];
-        }
-
-        // Add Customer Deliveries to node details
-        foreach ($deliveries as $del) {
-            $nodeDetails[$del['doc']] = [
-                'type' => 'Customer Outbound Delivery (إذن تسليم وشحن العميل)',
-                'code' => $del['doc'],
-                'title' => $del['customer'],
-                'status' => $del['status'] . ' ✓',
-                'fields' => [
-                    'Delivery Note Document (DN)' => $del['doc'],
-                    'Client Name & Legal Entity' => $del['customer'],
-                    'Shipped Unit Quantity' => $del['qty'],
-                    'Delivery Dispatch Date' => $del['date'] ?? '2026-10-25',
-                    'Authorized Logistics Carrier' => $del['carrier'] ?? 'DHL Express Pharma Temperature-Controlled',
-                    'Shipment Tracking Waybill #' => $del['tracking'] ?? 'TRK-9817263',
-                    'Delivery Destination Address' => 'Corso Vittorio Emanuele II, Milan / Rome, Italy',
-                    'Proof of Delivery (POD) Receipt' => 'Signed & Confirmed on Delivery Slip',
-                ],
-                'coaAvailable' => true,
-                'coaFilename' => 'DN-POD-' . $del['doc'] . '.pdf',
-            ];
-        }
-
-        // Emergency Recall Impact Assessment
-        $recallAnalysis = [
-            'riskScore' => 'Critical (Class I / II Regulatory Recall Protocol)',
-            'scope' => 'Complete Commercial Distribution Lock',
-            'affectedBatches' => array_values(array_unique(array_merge([$primaryRecord->finished_lot], $sharedRecords))),
-            'affectedProductionOrders' => [$primaryRecord->production_order],
-            'totalUnitsAtRisk' => $currentMeta['units'],
-            'retailExposureEur' => $currentMeta['valueEur'],
-            'customerContacts' => array_map(function($d) {
-                return [
-                    'doc' => $d['doc'],
-                    'customer' => $d['customer'],
-                    'qty' => $d['qty'],
-                    'phone' => '+39 02 8945 ' . rand(1000, 9999),
-                    'email' => 'regulatory@' . strtolower(explode(' ', $d['customer'])[0]) . '.it',
-                    'status' => 'Pending Immediate Recall Notice',
-                ];
-            }, $deliveries),
-            'actionPlan' => [
-                '1. Immediate Warehouse Stock Lock: Place all unpicked inventory into Biohazard/Quarantine Zone Q.',
-                '2. Regulatory Agency Notification: Transmit Form 382 to AIFA / Italian Ministry of Health within 24 hours (EU 1223/2009 Art. 25).',
-                '3. Customer Urgent Recall Telex: Issue stop-sale notices and returns shipping waybills to all distribution hubs.',
-                '4. Quarantine & Condemnation: Seal returned inventory under QA supervision with formal Certificate of Destruction.',
-            ],
-        ];
-
         return response()->json([
-            'record' => [
-                'id' => $primaryRecord->id,
-                'finished_lot' => $primaryRecord->finished_lot,
-                'product_name' => $productNames[$primaryRecord->finished_lot] ?? 'Cosmetic Product',
-                'supplier_po' => $primaryRecord->supplier_po,
-                'supplier_name' => $primaryRecord->supplier_name,
-                'raw_materials' => $rawMaterials,
-                'production_order' => $primaryRecord->production_order,
-                'bulk_batch' => $primaryRecord->bulk_batch,
-                'customer_deliveries' => $deliveries,
+            'finishedLot' => $primaryRecord->finished_lot,
+            'productName' => $primaryRecord->production_order,
+            'supplier' => [
+                'name' => $primaryRecord->supplier_name,
+                'po' => $primaryRecord->supplier_po,
             ],
-            'allRecords' => $allRecords->map(function($r) use ($productNames, $unitsMap) {
-                return [
-                    'finished_lot' => $r->finished_lot,
-                    'product_name' => $productNames[$r->finished_lot] ?? 'Product',
-                    'production_order' => $r->production_order,
-                    'supplier_po' => $r->supplier_po,
-                    'units' => $unitsMap[$r->finished_lot]['units'] ?? '10,000',
-                ];
-            }),
-            'matchedEntity' => [
-                'query' => $matchedQueryValue,
-                'type' => $matchedEntityType,
+            'rawMaterials' => $rawMaterials,
+            'production' => [
+                'batch' => $primaryRecord->bulk_batch,
+                'mo' => $primaryRecord->production_order,
             ],
-            'stats' => [
-                'materialsTraced' => count($rawMaterials),
-                'productionRecords' => 1,
-                'finishedUnits' => $currentMeta['units'],
-                'customersImpacted' => count($deliveries),
-                'batchValueEur' => $currentMeta['valueEur'],
-                'complianceStatus' => 'GMP ISO 22716 & 21 CFR Part 11 Certified',
-            ],
-            'nodeDetails' => $nodeDetails,
-            'recallAnalysis' => $recallAnalysis,
-            'crossUsageMap' => $crossUsageMap,
+            'deliveries' => $deliveries,
+            'allRecords' => $allRecords->map(fn($r) => [
+                'finished_lot' => $r->finished_lot,
+                'production_order' => $r->production_order,
+                'supplier_po' => $r->supplier_po,
+            ]),
         ]);
     }
 
     /**
-     * Emergency Recall Quarantine Hold Trigger
+     * Emergency Recall Quarantine Hold Trigger (Transactional + Real Audit + No Silent Catch)
      */
     public function triggerRecallHold(Request $request)
     {
-        $lotNumber = $request->input('lotNumber', 'FG-250415-A');
-        $reason = $request->input('reason', 'Critical Contamination Out-of-Specification (OOS)');
-        $authorizedBy = $request->input('authorizedBy', 'Elena Rossi (Head of QA)');
+        $validated = $request->validate([
+            'lotNumber' => 'required|string|max:64',
+            'reason' => 'nullable|string|max:500',
+        ]);
 
-        // Log into QA Releases / Audit table
-        try {
-            DB::table('qa_releases')->insert([
-                'batch_number' => $lotNumber,
-                'qa_manager' => $authorizedBy,
-                'disposition' => 'Quarantine Recall',
-                'reason' => "EMERGENCY RECALL TRIGGERED: {$reason}",
-                'released_at' => now(),
-                'created_at' => now(),
+        $lotNumber = trim($validated['lotNumber']);
+        $reason = trim((string)($validated['reason'] ?? 'Critical Contamination / Out-of-Specification Recall'));
+        $user = $request->user();
+        $authorizedBy = $this->actorName($request, 'QA Manager');
+
+        $lot = DB::table('lots')->where('lot_number', $lotNumber)->first();
+        if (!$lot) {
+            return response()->json([
+                'error' => "Lot '{$lotNumber}' not found in inventory.",
+                'error_ar' => "اللوت '{$lotNumber}' غير موجود في المخزون.",
+            ], 404);
+        }
+
+        DB::transaction(function () use ($lot, $lotNumber, $reason, $authorizedBy, $user) {
+            DB::table('lots')->where('id', $lot->id)->update([
+                'status' => 'Quarantine',
+                'storage_location' => 'WH-Q · RECALL LOCK',
                 'updated_at' => now(),
             ]);
-        } catch (\Throwable $e) {
-            // Gracefully handled
-        }
+
+            DB::table('inventory_ledger')->insert([
+                'lot_id' => $lot->id,
+                'transaction_type' => 'recall_hold',
+                'quantity_change' => 0,
+                'running_balance' => $lot->quantity,
+                'source_document' => 'RECALL-' . date('ymd'),
+                'user_name' => $authorizedBy,
+                'notes' => "EMERGENCY RECALL QUARANTINE HOLD: {$reason}",
+                'created_at' => now(),
+            ]);
+
+            DB::table('qa_releases')->insert([
+                'batch_number' => $lotNumber,
+                'user_id' => $user?->id,
+                'qa_manager_name' => $authorizedBy,
+                'disposition' => 'Quarantine Recall',
+                'approval_reason' => "EMERGENCY RECALL TRIGGERED: {$reason}",
+                'signature_statement' => "Recall Hold activated on lot {$lotNumber}",
+                'released_at' => now(),
+            ]);
+        });
+
+        AuditLogger::log($request, 'qa.recall_hold', 'lot', $lotNumber, "Emergency Recall Hold placed on {$lotNumber}: {$reason}");
+        AuditLogger::clearDashboardCache();
 
         return response()->json([
             'success' => true,
-            'message' => "🚨 EMERGENCY RECALL ACTION REGISTERED: Finished lot {$lotNumber} placed in mandatory Quarantine Lock. Commercial shipments halted.",
+            'message' => "EMERGENCY RECALL REGISTERED: Lot {$lotNumber} locked in Quarantine. Commercial shipments halted.",
             'timestamp' => now()->format('d M Y · H:i:s T'),
             'authorizedBy' => $authorizedBy,
         ]);
     }
 
     /**
-     * Universal Search Across Lots, Formulas, Batches, Items
+     * Universal Search Across Lots, Formulas, Batches, Items, QC, Suppliers & Invoices
      */
     public function universalSearch(Request $request)
     {
-        $q = trim($request->query('q', ''));
+        $q = trim((string)$request->query('q', ''));
         if (strlen($q) < 1) {
             return response()->json(['results' => []]);
         }
 
         $results = [];
 
-        // 1. Formulations
         $formulations = DB::table('formulations')
-            ->where('code', 'like', "%{$q}%")
-            ->orWhere('product_name', 'like', "%{$q}%")
-            ->orWhere('category', 'like', "%{$q}%")
-            ->orWhere('author_name', 'like', "%{$q}%")
-            ->limit(5)
-            ->get();
+            ->where(function ($qb) use ($q) {
+                $qb->where('code', 'like', "%{$q}%")
+                    ->orWhere('product_name', 'like', "%{$q}%")
+                    ->orWhere('category', 'like', "%{$q}%");
+            })
+            ->limit(5)->get();
 
         foreach ($formulations as $f) {
             $results[] = [
@@ -2173,16 +3100,15 @@ class PhaseOneApiController extends Controller
             ];
         }
 
-        // 2. Inventory Lots
         $lots = DB::table('lots')
             ->join('items', 'lots.item_id', '=', 'items.id')
-            ->where('lots.lot_number', 'like', "%{$q}%")
-            ->orWhere('items.name', 'like', "%{$q}%")
-            ->orWhere('lots.storage_location', 'like', "%{$q}%")
-            ->orWhere('lots.supplier_name', 'like', "%{$q}%")
-            ->select('lots.*', 'items.name as item_name', 'items.code as item_code')
-            ->limit(6)
-            ->get();
+            ->where(function ($qb) use ($q) {
+                $qb->where('lots.lot_number', 'like', "%{$q}%")
+                    ->orWhere('items.name', 'like', "%{$q}%")
+                    ->orWhere('lots.storage_location', 'like', "%{$q}%");
+            })
+            ->select('lots.*', 'items.name as item_name')
+            ->limit(6)->get();
 
         foreach ($lots as $l) {
             $results[] = [
@@ -2196,19 +3122,19 @@ class PhaseOneApiController extends Controller
             ];
         }
 
-        // 3. Production Batches
         $batches = DB::table('production_batches')
-            ->where('batch_number', 'like', "%{$q}%")
-            ->orWhere('product_name', 'like', "%{$q}%")
-            ->orWhere('line_code', 'like', "%{$q}%")
-            ->limit(5)
-            ->get();
+            ->where(function ($qb) use ($q) {
+                $qb->where('batch_number', 'like', "%{$q}%")
+                    ->orWhere('product_name', 'like', "%{$q}%")
+                    ->orWhere('line_code', 'like', "%{$q}%");
+            })
+            ->limit(5)->get();
 
         foreach ($batches as $b) {
             $results[] = [
                 'type' => 'batch',
                 'title' => "Batch {$b->batch_number} · {$b->product_name}",
-                'subtitle' => "Line: {$b->line_code} · Progress: {$b->progress}% · Time: {$b->start_time} - {$b->end_time}",
+                'subtitle' => "Line: {$b->line_code} · Progress: {$b->progress}%",
                 'badge' => $b->status,
                 'badgeTone' => $b->status === 'Released' ? 'approved' : ($b->status === 'Running' ? 'info' : 'warning'),
                 'target' => 'dispensing',
@@ -2216,20 +3142,19 @@ class PhaseOneApiController extends Controller
             ];
         }
 
-        // 4. Raw Materials & Items
         $items = DB::table('items')
-            ->where('code', 'like', "%{$q}%")
-            ->orWhere('name', 'like', "%{$q}%")
-            ->orWhere('inci_name', 'like', "%{$q}%")
-            ->orWhere('technical_name', 'like', "%{$q}%")
-            ->limit(5)
-            ->get();
+            ->where(function ($qb) use ($q) {
+                $qb->where('code', 'like', "%{$q}%")
+                    ->orWhere('name', 'like', "%{$q}%")
+                    ->orWhere('inci_name', 'like', "%{$q}%");
+            })
+            ->limit(5)->get();
 
         foreach ($items as $it) {
             $results[] = [
                 'type' => 'item',
                 'title' => "{$it->code} · {$it->name}",
-                'subtitle' => "INCI: {$it->inci_name} · Type: " . ucwords(str_replace('_', ' ', $it->type)) . " · Unit: €{$it->cost_per_unit}/{$it->unit}",
+                'subtitle' => "INCI: {$it->inci_name} · €{$it->cost_per_unit}/{$it->unit}",
                 'badge' => strtoupper($it->type),
                 'badgeTone' => 'info',
                 'target' => 'inventory',
@@ -2237,13 +3162,13 @@ class PhaseOneApiController extends Controller
             ];
         }
 
-        // 5. QC Samples
         $samples = DB::table('qc_samples')
-            ->where('sample_number', 'like', "%{$q}%")
-            ->orWhere('batch_number', 'like', "%{$q}%")
-            ->orWhere('product_name', 'like', "%{$q}%")
-            ->limit(4)
-            ->get();
+            ->where(function ($qb) use ($q) {
+                $qb->where('sample_number', 'like', "%{$q}%")
+                    ->orWhere('batch_number', 'like', "%{$q}%")
+                    ->orWhere('product_name', 'like', "%{$q}%");
+            })
+            ->limit(4)->get();
 
         foreach ($samples as $s) {
             $results[] = [
@@ -2257,20 +3182,18 @@ class PhaseOneApiController extends Controller
             ];
         }
 
-        // 6. Approved Suppliers & Vendors (Procurement Link)
         $suppliers = DB::table('suppliers')
-            ->where('name', 'like', "%{$q}%")
-            ->orWhere('code', 'like', "%{$q}%")
-            ->orWhere('materials_supplied', 'like', "%{$q}%")
-            ->orWhere('contact_person', 'like', "%{$q}%")
-            ->limit(4)
-            ->get();
+            ->where(function ($qb) use ($q) {
+                $qb->where('name', 'like', "%{$q}%")
+                    ->orWhere('code', 'like', "%{$q}%");
+            })
+            ->limit(4)->get();
 
         foreach ($suppliers as $sup) {
             $results[] = [
                 'type' => 'supplier',
                 'title' => "Vendor: {$sup->name} ({$sup->code})",
-                'subtitle' => "Supplies: {$sup->materials_supplied} · Contact: {$sup->contact_person} · Terms: {$sup->payment_terms}",
+                'subtitle' => "Contact: {$sup->contact_person} · Terms: {$sup->payment_terms}",
                 'badge' => $sup->status,
                 'badgeTone' => $sup->status === 'Active' ? 'approved' : 'warning',
                 'target' => 'procurement',
@@ -2278,20 +3201,20 @@ class PhaseOneApiController extends Controller
             ];
         }
 
-        // 7. Purchase Invoices & Orders (Procurement Link)
         $invoices = DB::table('purchase_invoices')
-            ->where('invoice_number', 'like', "%{$q}%")
-            ->orWhere('supplier_name', 'like', "%{$q}%")
-            ->limit(4)
-            ->get();
+            ->where(function ($qb) use ($q) {
+                $qb->where('invoice_number', 'like', "%{$q}%")
+                    ->orWhere('supplier_name', 'like', "%{$q}%");
+            })
+            ->limit(4)->get();
 
         foreach ($invoices as $inv) {
             $results[] = [
                 'type' => 'invoice',
                 'title' => "PO/Invoice {$inv->invoice_number} · {$inv->supplier_name}",
-                'subtitle' => "Date: {$inv->invoice_date} · Total: €" . number_format($inv->total_amount, 2) . " · Status: {$inv->status}",
+                'subtitle' => "Date: {$inv->invoice_date} · Total: €" . number_format((float)$inv->total_amount, 2),
                 'badge' => $inv->status,
-                'badgeTone' => $inv->status === 'Paid' ? 'approved' : ($inv->status === 'Received' ? 'info' : 'warning'),
+                'badgeTone' => $inv->status === 'Received' ? 'approved' : 'warning',
                 'target' => 'procurement',
                 'payload' => $inv->invoice_number,
             ];
@@ -2304,323 +3227,119 @@ class PhaseOneApiController extends Controller
         ]);
     }
 
-    /**
-     * QR Code / Barcode Instant Lookup & Decoding (Smart GS1 / Structured String Parser)
-     */
     public function qrLookup(Request $request)
     {
-        $raw = trim($request->query('code', ''));
-        if (!$raw) {
+        $raw = trim((string)$request->query('code', ''));
+        if ($raw === '') {
             return response()->json(['error' => 'No QR / Barcode data provided'], 400);
         }
 
-        // Clean surrounding quotes or markdown
         $cleaned = trim($raw, " '\"\t\n\r\0\x0B");
-
-        // Collect all possible candidate keys from the raw scan
         $candidates = [$cleaned];
 
-        // 1. Structured Key:Value parser (e.g. LOT:GLY-8821-IT|ITEM:RM-03001|QTY:1240kg)
-        if (preg_match('/LOT[:=]([A-Za-z0-9\-_]+)/i', $cleaned, $m)) {
-            $candidates[] = trim($m[1]);
-        }
-        if (preg_match('/(?:FORMULA|FRM)[:=]([A-Za-z0-9\-_]+)/i', $cleaned, $m)) {
-            $candidates[] = trim($m[1]);
-        }
-        if (preg_match('/(?:BATCH|MO)[:=]([A-Za-z0-9\-_]+)/i', $cleaned, $m)) {
-            $candidates[] = trim($m[1]);
-        }
-        if (preg_match('/(?:ITEM|CODE)[:=]([A-Za-z0-9\-_]+)/i', $cleaned, $m)) {
-            $candidates[] = trim($m[1]);
-        }
-        if (preg_match('/(?:SAMPLE|QC)[:=]([A-Za-z0-9\-_]+)/i', $cleaned, $m)) {
-            $candidates[] = trim($m[1]);
-        }
-
-        // 2. Tokenized segments by delimiter (| , ; / \n space)
-        $tokens = preg_split('/[|,;\/\s]+/', $cleaned);
-        foreach ($tokens as $t) {
-            $t = trim($t);
-            if (!empty($t) && strlen($t) >= 3) {
-                // If token contains prefix like LOT:GLY... strip prefix
-                if (str_contains($t, ':')) {
-                    $parts = explode(':', $t, 2);
-                    $candidates[] = trim($parts[1]);
-                } else {
-                    $candidates[] = $t;
-                }
+        foreach (['/LOT[:=]([A-Za-z0-9\-_]+)/i', '/(?:FORMULA|FRM)[:=]([A-Za-z0-9\-_]+)/i', '/(?:BATCH|MO)[:=]([A-Za-z0-9\-_]+)/i', '/(?:ITEM|CODE)[:=]([A-Za-z0-9\-_]+)/i', '/(?:SAMPLE|QC)[:=]([A-Za-z0-9\-_]+)/i'] as $rx) {
+            if (preg_match($rx, $cleaned, $m)) {
+                $candidates[] = trim($m[1]);
             }
         }
 
-        // Remove duplicates
+        foreach (preg_split('/[|,;\/\s]+/', $cleaned) as $t) {
+            $t = trim($t);
+            if ($t !== '' && strlen($t) >= 3) {
+                $candidates[] = str_contains($t, ':') ? trim(explode(':', $t, 2)[1]) : $t;
+            }
+        }
         $candidates = array_values(array_unique(array_filter($candidates)));
 
-        // Try looking up candidates in database with try-catch resilience
-        try {
-            // 1. Check Lots
-            foreach ($candidates as $cand) {
-                $lot = DB::table('lots')
-                    ->join('items', 'lots.item_id', '=', 'items.id')
-                    ->where('lots.lot_number', $cand)
-                    ->orWhere('lots.lot_number', 'like', "%{$cand}%")
-                    ->select('lots.*', 'items.name as item_name', 'items.code as item_code', 'items.inci_name')
-                    ->first();
-
-                if ($lot) {
-                    return response()->json([
-                        'found' => true,
-                        'entityType' => 'Approved Raw Material Lot',
-                        'targetPage' => 'inventory',
-                        'targetId' => $lot->lot_number,
-                        'header' => "Lot {$lot->lot_number}",
-                        'title' => $lot->item_name,
-                        'details' => [
-                            ['label' => 'Item Code', 'value' => $lot->item_code],
-                            ['label' => 'INCI Name', 'value' => $lot->inci_name ?: 'N/A'],
-                            ['label' => 'Current Stock', 'value' => "{$lot->quantity} {$lot->unit}"],
-                            ['label' => 'Storage Location', 'value' => $lot->storage_location],
-                            ['label' => 'Expiry Date', 'value' => $lot->expiry_date ?: 'N/A'],
-                            ['label' => 'Supplier', 'value' => $lot->supplier_name ?: 'Direct Material'],
-                        ],
-                        'status' => $lot->status,
-                        'statusTone' => $lot->status === 'Approved' ? 'approved' : ($lot->status === 'Quarantine' ? 'warning' : 'danger'),
-                        'actionText' => 'Open in Inventory & Lots',
-                        'scannedCode' => $cand,
-                    ]);
-                }
-            }
-
-            // 2. Check Formulations
-            foreach ($candidates as $cand) {
-                $form = DB::table('formulations')
-                    ->where('code', $cand)
-                    ->orWhere('code', 'like', "%{$cand}%")
-                    ->first();
-
-                if ($form) {
-                    return response()->json([
-                        'found' => true,
-                        'entityType' => 'Approved Formulation Master',
-                        'targetPage' => 'formulation',
-                        'targetId' => $form->code,
-                        'header' => "Formula {$form->code}",
-                        'title' => $form->product_name,
-                        'details' => [
-                            ['label' => 'Version', 'value' => $form->version],
-                            ['label' => 'Category', 'value' => $form->category],
-                            ['label' => 'Author', 'value' => $form->author_name],
-                            ['label' => 'Batch Scale Size', 'value' => "{$form->target_batch_size} kg"],
-                            ['label' => 'pH Specification', 'value' => $form->ph_spec],
-                        ],
-                        'status' => $form->status,
-                        'statusTone' => $form->status === 'Approved' ? 'approved' : 'warning',
-                        'actionText' => 'Open in Formulation Studio',
-                        'scannedCode' => $cand,
-                    ]);
-                }
-            }
-
-            // 3. Check Production Batches
-            foreach ($candidates as $cand) {
-                $batch = DB::table('production_batches')
-                    ->where('batch_number', $cand)
-                    ->orWhere('batch_number', 'like', "%{$cand}%")
-                    ->first();
-
-                if ($batch) {
-                    return response()->json([
-                        'found' => true,
-                        'entityType' => 'Active Production Batch (eBMR)',
-                        'targetPage' => 'dispensing',
-                        'targetId' => $batch->batch_number,
-                        'header' => "Batch {$batch->batch_number}",
-                        'title' => $batch->product_name,
-                        'details' => [
-                            ['label' => 'Line Code', 'value' => $batch->line_code],
-                            ['label' => 'Progress', 'value' => "{$batch->progress}%"],
-                            ['label' => 'Schedule', 'value' => "{$batch->start_time} - {$batch->end_time}"],
-                            ['label' => 'Target Size', 'value' => "{$batch->target_size} kg"],
-                        ],
-                        'status' => $batch->status,
-                        'statusTone' => $batch->status === 'Released' ? 'approved' : 'info',
-                        'actionText' => 'Open Batch eBMR & Dispensing',
-                        'scannedCode' => $cand,
-                    ]);
-                }
-            }
-
-            // 4. Check Items (Raw Material or Finished Good)
-            foreach ($candidates as $cand) {
-                $item = DB::table('items')
-                    ->where('code', $cand)
-                    ->orWhere('code', 'like', "%{$cand}%")
-                    ->first();
-
-                if ($item) {
-                    return response()->json([
-                        'found' => true,
-                        'entityType' => 'Material Master Spec',
-                        'targetPage' => 'inventory',
-                        'targetId' => $item->code,
-                        'header' => "Item {$item->code}",
-                        'title' => $item->name,
-                        'details' => [
-                            ['label' => 'INCI Name', 'value' => $item->inci_name ?: 'N/A'],
-                            ['label' => 'CAS Number', 'value' => $item->cas_number ?: 'N/A'],
-                            ['label' => 'Type', 'value' => ucwords(str_replace('_', ' ', $item->type))],
-                            ['label' => 'Unit Cost', 'value' => "€{$item->cost_per_unit}/{$item->unit}"],
-                        ],
-                        'status' => 'Master Record',
-                        'statusTone' => 'info',
-                        'actionText' => 'Inspect Material in Inventory',
-                        'scannedCode' => $cand,
-                    ]);
-                }
-            }
-
-            // 5. Check QC Samples
-            foreach ($candidates as $cand) {
-                $sample = DB::table('qc_samples')
-                    ->where('sample_number', $cand)
-                    ->orWhere('sample_number', 'like', "%{$cand}%")
-                    ->first();
-
-                if ($sample) {
-                    return response()->json([
-                        'found' => true,
-                        'entityType' => 'Laboratory QC Sample',
-                        'targetPage' => 'quality',
-                        'targetId' => $sample->sample_number,
-                        'header' => "Sample {$sample->sample_number}",
-                        'title' => $sample->product_name,
-                        'details' => [
-                            ['label' => 'Batch Reference', 'value' => $sample->batch_number],
-                            ['label' => 'Analyst', 'value' => $sample->analyst_name],
-                            ['label' => 'COA Document', 'value' => $sample->coa_filename ?: 'Pending'],
-                        ],
-                        'status' => $sample->status,
-                        'statusTone' => $sample->status === 'Approved' ? 'approved' : 'warning',
-                        'actionText' => 'Open Quality Review',
-                        'scannedCode' => $cand,
-                    ]);
-                }
-            }
-        } catch (\Throwable $e) {
-            // Fallback for resilient offline lookup
-        }
-
-        // 6. Benchmark Known Entity Dictionary Fallback (in case of offline/sandbox DB)
-        $knownEntities = [
-            'GLY-8821-IT' => [
-                'found' => true,
-                'entityType' => 'Approved Raw Material Lot',
-                'targetPage' => 'inventory',
-                'targetId' => 'GLY-8821-IT',
-                'header' => 'Lot GLY-8821-IT',
-                'title' => 'Vegetable Glycerin 99.5% EP/USP',
-                'details' => [
-                    ['label' => 'Item Code', 'value' => 'RM-03001'],
-                    ['label' => 'INCI Name', 'value' => 'Glycerin'],
-                    ['label' => 'Current Stock', 'value' => '1,240 kg'],
-                    ['label' => 'Storage Location', 'value' => 'A-01-04 (Warehouse Zone A)'],
-                    ['label' => 'Expiry Date', 'value' => '2027-04-15'],
-                    ['label' => 'Supplier', 'value' => 'Oleon N.V. (Belgium)'],
-                ],
-                'status' => 'Approved',
-                'statusTone' => 'approved',
-                'actionText' => 'Open in Inventory & Lots',
-            ],
-            'RET-24018' => [
-                'found' => true,
-                'entityType' => 'Quarantine Raw Material Lot',
-                'targetPage' => 'inventory',
-                'targetId' => 'RET-24018',
-                'header' => 'Lot RET-24018',
-                'title' => 'Retinol 10% Encapsulated Liposomes',
-                'details' => [
-                    ['label' => 'Item Code', 'value' => 'RM-03004'],
-                    ['label' => 'INCI Name', 'value' => 'Retinol, Phospholipids'],
-                    ['label' => 'Current Stock', 'value' => '45 kg'],
-                    ['label' => 'Storage Location', 'value' => 'C-01-01 (Cold Storage 4°C)'],
-                    ['label' => 'Status', 'value' => 'QC Hold / Pending Microbial Test'],
-                ],
-                'status' => 'Quarantine',
-                'statusTone' => 'warning',
-                'actionText' => 'Open in Inventory & Lots',
-            ],
-            'FRM-SC-0042' => [
-                'found' => true,
-                'entityType' => 'Approved Formulation Master',
-                'targetPage' => 'formulation',
-                'targetId' => 'FRM-SC-0042',
-                'header' => 'Formula FRM-SC-0042',
-                'title' => 'Anti-Aging Renewal Cream 50ml (Rev 4.2)',
-                'details' => [
-                    ['label' => 'Version', 'value' => '4.2'],
-                    ['label' => 'Category', 'value' => 'Skin Care / Emulsion'],
-                    ['label' => 'Batch Scale Size', 'value' => '1,000 kg'],
-                    ['label' => 'pH Specification', 'value' => '5.20 - 5.80'],
-                ],
-                'status' => 'Approved',
-                'statusTone' => 'approved',
-                'actionText' => 'Open in Formulation Studio',
-            ],
-            'B-25-0415' => [
-                'found' => true,
-                'entityType' => 'Active Production Batch (eBMR)',
-                'targetPage' => 'dispensing',
-                'targetId' => 'B-25-0415',
-                'header' => 'Batch B-25-0415',
-                'title' => 'Anti-Aging Renewal Cream 50ml (Line L01)',
-                'details' => [
-                    ['label' => 'Line Code', 'value' => 'L01'],
-                    ['label' => 'Progress', 'value' => '67% (Phase A/B Weighed)'],
-                    ['label' => 'Target Size', 'value' => '1,000 kg'],
-                ],
-                'status' => 'Running',
-                'statusTone' => 'info',
-                'actionText' => 'Open Batch eBMR & Dispensing',
-            ],
-            'QC-S-004182' => [
-                'found' => true,
-                'entityType' => 'Laboratory QC Sample',
-                'targetPage' => 'quality',
-                'targetId' => 'QC-S-004182',
-                'header' => 'Sample QC-S-004182',
-                'title' => 'HydraGlow Hyaluronic Vitamin C Serum 30ml',
-                'details' => [
-                    ['label' => 'Batch Reference', 'value' => 'B-25-0398'],
-                    ['label' => 'Analyst', 'value' => 'Luca Bellini (Senior Analyst)'],
-                    ['label' => 'COA Status', 'value' => 'COA-QC-004182.pdf Verified'],
-                ],
-                'status' => 'Pending QA Release',
-                'statusTone' => 'warning',
-                'actionText' => 'Open Quality Review',
-            ],
-            'FG-250415-A' => [
-                'found' => true,
-                'entityType' => 'Finished Commercial Batch Lot',
-                'targetPage' => 'trace',
-                'targetId' => 'FG-250415-A',
-                'header' => 'Finished Lot FG-250415-A',
-                'title' => 'Anti-Aging Renewal Cream 50ml (18,400 Units)',
-                'details' => [
-                    ['label' => 'Production MO', 'value' => 'MO-2025-0415'],
-                    ['label' => 'Bulk Batch', 'value' => 'BULK-25-0415'],
-                    ['label' => 'Release Status', 'value' => 'GMP Released / ISO 22716'],
-                ],
-                'status' => 'Released',
-                'statusTone' => 'approved',
-                'actionText' => 'Inspect Lot Traceability Chain',
-            ],
-        ];
-
         foreach ($candidates as $cand) {
-            foreach ($knownEntities as $k => $info) {
-                if (stripos($cand, $k) !== false || stripos($k, $cand) !== false) {
-                    $info['scannedCode'] = $cand;
-                    return response()->json($info);
-                }
+            $lot = DB::table('lots')
+                ->join('items', 'lots.item_id', '=', 'items.id')
+                ->where('lots.lot_number', $cand)
+                ->select('lots.*', 'items.name as item_name', 'items.code as item_code', 'items.inci_name')
+                ->first();
+
+            if ($lot) {
+                return response()->json([
+                    'found' => true,
+                    'entityType' => 'Inventory Lot',
+                    'targetPage' => 'inventory',
+                    'targetId' => $lot->lot_number,
+                    'header' => "Lot {$lot->lot_number}",
+                    'title' => $lot->item_name,
+                    'details' => [
+                        ['label' => 'Item Code', 'value' => $lot->item_code],
+                        ['label' => 'INCI Name', 'value' => $lot->inci_name ?: 'N/A'],
+                        ['label' => 'Current Stock', 'value' => "{$lot->quantity} {$lot->unit}"],
+                        ['label' => 'Storage Location', 'value' => $lot->storage_location],
+                        ['label' => 'Expiry Date', 'value' => $lot->expiry_date ?: 'N/A'],
+                    ],
+                    'status' => $lot->status,
+                    'statusTone' => $lot->status === 'Approved' ? 'approved' : ($lot->status === 'Quarantine' ? 'warning' : 'danger'),
+                    'actionText' => 'Open in Inventory & Lots',
+                    'scannedCode' => $cand,
+                ]);
+            }
+
+            $form = DB::table('formulations')->where('code', $cand)->first();
+            if ($form) {
+                return response()->json([
+                    'found' => true,
+                    'entityType' => 'Formulation Master',
+                    'targetPage' => 'formulation',
+                    'targetId' => $form->code,
+                    'header' => "Formula {$form->code}",
+                    'title' => $form->product_name,
+                    'details' => [
+                        ['label' => 'Version', 'value' => $form->version],
+                        ['label' => 'Category', 'value' => $form->category],
+                        ['label' => 'Batch Scale Size', 'value' => "{$form->target_batch_size} kg"],
+                    ],
+                    'status' => $form->status,
+                    'statusTone' => $form->status === 'Approved' ? 'approved' : 'warning',
+                    'actionText' => 'Open in Formulation Studio',
+                    'scannedCode' => $cand,
+                ]);
+            }
+
+            $batch = DB::table('production_batches')->where('batch_number', $cand)->first();
+            if ($batch) {
+                return response()->json([
+                    'found' => true,
+                    'entityType' => 'Production Batch (eBMR)',
+                    'targetPage' => 'dispensing',
+                    'targetId' => $batch->batch_number,
+                    'header' => "Batch {$batch->batch_number}",
+                    'title' => $batch->product_name,
+                    'details' => [
+                        ['label' => 'Line Code', 'value' => $batch->line_code],
+                        ['label' => 'Progress', 'value' => "{$batch->progress}%"],
+                        ['label' => 'Target Size', 'value' => "{$batch->target_size} kg"],
+                    ],
+                    'status' => $batch->status,
+                    'statusTone' => $batch->status === 'Released' ? 'approved' : 'info',
+                    'actionText' => 'Open Batch eBMR & Dispensing',
+                    'scannedCode' => $cand,
+                ]);
+            }
+
+            $sample = DB::table('qc_samples')->where('sample_number', $cand)->first();
+            if ($sample) {
+                return response()->json([
+                    'found' => true,
+                    'entityType' => 'Laboratory QC Sample',
+                    'targetPage' => 'quality',
+                    'targetId' => $sample->sample_number,
+                    'header' => "Sample {$sample->sample_number}",
+                    'title' => $sample->product_name,
+                    'details' => [
+                        ['label' => 'Batch Reference', 'value' => $sample->batch_number],
+                        ['label' => 'Analyst', 'value' => $sample->analyst_name],
+                    ],
+                    'status' => $sample->status,
+                    'statusTone' => $sample->status === 'Approved' ? 'approved' : 'warning',
+                    'actionText' => 'Open Quality Review',
+                    'scannedCode' => $cand,
+                ]);
             }
         }
 
@@ -2628,7 +3347,565 @@ class PhaseOneApiController extends Controller
             'found' => false,
             'code' => $raw,
             'parsedCandidates' => $candidates,
-            'message' => "Unrecognized barcode/QR format: '{$raw}'. Not currently registered in Beauty Italy Factory database.",
+            'message' => "Unrecognized barcode/QR: '{$raw}'. Not registered in Beauty Italy Factory database.",
         ]);
+    }
+
+    /**
+     * Get All Customers / Private-Label Brands with Aggregated Order & Delivery Metrics (Zero N+1)
+     */
+    public function getCustomers()
+    {
+        $customers = DB::table('customers')
+            ->leftJoin('sales_orders', function ($join) {
+                $join->on('customers.id', '=', 'sales_orders.customer_id')
+                    ->where('sales_orders.status', '!=', 'Cancelled');
+            })
+            ->select(
+                'customers.id',
+                'customers.code',
+                'customers.name',
+                'customers.brand_name',
+                'customers.customer_type',
+                'customers.contact_person',
+                'customers.phone',
+                'customers.email',
+                'customers.address',
+                'customers.tax_number',
+                'customers.payment_terms',
+                'customers.status',
+                'customers.notes',
+                DB::raw('COUNT(sales_orders.id) as orders_count'),
+                DB::raw('COALESCE(SUM(sales_orders.quantity), 0) as total_ordered_qty'),
+                DB::raw('COALESCE(SUM(sales_orders.dispatched_qty), 0) as total_dispatched_qty'),
+                DB::raw('COALESCE(SUM(sales_orders.total_amount), 0) as total_billed'),
+                DB::raw('COALESCE(SUM(sales_orders.paid_amount), 0) as total_paid')
+            )
+            ->groupBy(
+                'customers.id',
+                'customers.code',
+                'customers.name',
+                'customers.brand_name',
+                'customers.customer_type',
+                'customers.contact_person',
+                'customers.phone',
+                'customers.email',
+                'customers.address',
+                'customers.tax_number',
+                'customers.payment_terms',
+                'customers.status',
+                'customers.notes'
+            )
+            ->orderBy('customers.name')
+            ->get()
+            ->map(function ($c) {
+                $ordered = round((float)$c->total_ordered_qty, 3);
+                $dispatched = round((float)$c->total_dispatched_qty, 3);
+                $billed = round((float)$c->total_billed, 2);
+                $paid = round((float)$c->total_paid, 2);
+                $c->orders_count = (int)$c->orders_count;
+                $c->total_ordered_qty = $ordered;
+                $c->total_dispatched_qty = $dispatched;
+                $c->remaining_qty = max(0, round($ordered - $dispatched, 3));
+                $c->total_billed = $billed;
+                $c->total_paid = $paid;
+                $c->balance_due = max(0, round($billed - $paid, 2));
+                return $c;
+            });
+
+        return response()->json($customers);
+    }
+
+    public function storeCustomer(Request $request)
+    {
+        $validated = $request->validate([
+            'name' => 'required|string|max:255',
+            'brand_name' => 'nullable|string|max:255',
+            'code' => 'nullable|string|max:64|unique:customers,code',
+            'customer_type' => 'nullable|string|max:64',
+            'contact_person' => 'nullable|string|max:120',
+            'phone' => 'nullable|string|max:64',
+            'email' => 'nullable|email|max:120',
+            'address' => 'nullable|string|max:255',
+            'tax_number' => 'nullable|string|max:64',
+            'payment_terms' => 'nullable|string|max:80',
+            'status' => 'nullable|in:Active,On Hold,Suspended',
+            'notes' => 'nullable|string|max:1000',
+        ]);
+
+        $baseCode = !empty($validated['code'])
+            ? trim($validated['code'])
+            : 'CUST-' . strtoupper(substr(preg_replace('/[^a-zA-Z]/', '', $validated['name']) ?: 'CLI', 0, 4)) . '-' . random_int(100, 999);
+        $code = $baseCode;
+        while (DB::table('customers')->where('code', $code)->exists()) {
+            $code = $baseCode . '-' . random_int(10, 99);
+        }
+
+        $id = DB::table('customers')->insertGetId([
+            'code' => $code,
+            'name' => trim($validated['name']),
+            'brand_name' => !empty($validated['brand_name']) ? trim($validated['brand_name']) : trim($validated['name']),
+            'customer_type' => $validated['customer_type'] ?? 'Private Label Brand',
+            'contact_person' => $validated['contact_person'] ?? null,
+            'phone' => $validated['phone'] ?? null,
+            'email' => $validated['email'] ?? null,
+            'address' => $validated['address'] ?? null,
+            'tax_number' => $validated['tax_number'] ?? null,
+            'payment_terms' => $validated['payment_terms'] ?? 'Net 30 Days',
+            'status' => $validated['status'] ?? 'Active',
+            'notes' => $validated['notes'] ?? null,
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        $customer = DB::table('customers')->where('id', $id)->first();
+        AuditLogger::log($request, 'customer.created', 'customer', $customer->code, "Registered client/brand {$customer->name}");
+
+        return response()->json([
+            'success' => true,
+            'message' => "Customer / Brand '{$customer->name}' created successfully.",
+            'customer' => $customer,
+        ], 201);
+    }
+
+    public function updateCustomer(Request $request, $id)
+    {
+        $customer = DB::table('customers')->where('id', $id)->first();
+        if (!$customer) {
+            return response()->json(['error' => 'Customer not found'], 404);
+        }
+
+        $validated = $request->validate([
+            'name' => 'required|string|max:255',
+            'brand_name' => 'nullable|string|max:255',
+            'customer_type' => 'nullable|string|max:64',
+            'contact_person' => 'nullable|string|max:120',
+            'phone' => 'nullable|string|max:64',
+            'email' => 'nullable|email|max:120',
+            'address' => 'nullable|string|max:255',
+            'tax_number' => 'nullable|string|max:64',
+            'payment_terms' => 'nullable|string|max:80',
+            'status' => 'nullable|in:Active,On Hold,Suspended',
+            'notes' => 'nullable|string|max:1000',
+        ]);
+
+        DB::table('customers')->where('id', $id)->update([
+            'name' => trim($validated['name']),
+            'brand_name' => !empty($validated['brand_name']) ? trim($validated['brand_name']) : trim($validated['name']),
+            'customer_type' => $validated['customer_type'] ?? $customer->customer_type,
+            'contact_person' => $validated['contact_person'] ?? null,
+            'phone' => $validated['phone'] ?? null,
+            'email' => $validated['email'] ?? null,
+            'address' => $validated['address'] ?? null,
+            'tax_number' => $validated['tax_number'] ?? null,
+            'payment_terms' => $validated['payment_terms'] ?? $customer->payment_terms,
+            'status' => $validated['status'] ?? $customer->status,
+            'notes' => $validated['notes'] ?? null,
+            'updated_at' => now(),
+        ]);
+
+        $updated = DB::table('customers')->where('id', $id)->first();
+        AuditLogger::log($request, 'customer.updated', 'customer', $updated->code, "Updated client/brand {$updated->name}");
+
+        return response()->json([
+            'success' => true,
+            'message' => "Customer '{$updated->name}' updated.",
+            'customer' => $updated,
+        ]);
+    }
+
+    /**
+     * Get Sales Orders, Dispatches, Customers, Finished Goods Stock & Demand Ranking (Zero N+1)
+     */
+    public function getSalesOrders()
+    {
+        $orders = DB::table('sales_orders')
+            ->leftJoin('customers', 'sales_orders.customer_id', '=', 'customers.id')
+            ->select(
+                'sales_orders.*',
+                'customers.code as customer_code',
+                'customers.contact_person as customer_contact',
+                'customers.phone as customer_phone',
+                'customers.email as customer_email',
+                'customers.address as customer_address',
+                'customers.tax_number as customer_tax_number',
+                'customers.payment_terms as customer_payment_terms',
+                'customers.customer_type'
+            )
+            ->orderByDesc('sales_orders.id')
+            ->get();
+
+        $orderIds = $orders->pluck('id')->all();
+        $dispatchesByOrder = $orderIds
+            ? DB::table('sales_dispatches')
+                ->whereIn('sales_order_id', $orderIds)
+                ->orderByDesc('dispatched_at')
+                ->get()
+                ->groupBy('sales_order_id')
+            : collect();
+
+        $orders = $orders->map(function ($o) use ($dispatchesByOrder) {
+            $o->dispatches = $dispatchesByOrder->get($o->id, collect())->values();
+            $o->dispatched_qty = round((float)($o->dispatched_qty ?? 0), 3);
+            $o->remaining_qty = max(0, round((float)$o->quantity - $o->dispatched_qty, 3));
+            return $o;
+        });
+
+        $today = Carbon::today()->toDateString();
+
+        $finishedStock = DB::table('lots')
+            ->join('items', 'lots.item_id', '=', 'items.id')
+            ->where('items.type', 'finished_good')
+            ->where('lots.status', 'Approved')
+            ->where('lots.quantity', '>', 0)
+            ->where(function ($q) use ($today) {
+                $q->whereNull('lots.expiry_date')->orWhere('lots.expiry_date', '>=', $today);
+            })
+            ->select(
+                'items.name as product_name',
+                'items.code as item_code',
+                'items.unit',
+                DB::raw('SUM(lots.quantity) as available_qty'),
+                DB::raw('COUNT(lots.id) as lot_count')
+            )
+            ->groupBy('items.name', 'items.code', 'items.unit')
+            ->get();
+
+        $finishedLots = DB::table('lots')
+            ->join('items', 'lots.item_id', '=', 'items.id')
+            ->where('items.type', 'finished_good')
+            ->where('lots.status', 'Approved')
+            ->where('lots.quantity', '>', 0)
+            ->select('lots.lot_number', 'items.name as product_name', 'lots.quantity', 'lots.unit')
+            ->orderByDesc('lots.id')
+            ->get();
+
+        $demandRanking = DB::table('sales_orders')
+            ->where('status', '!=', 'Cancelled')
+            ->selectRaw('product_name, SUM(quantity) as total_demanded, SUM(dispatched_qty) as total_dispatched, COUNT(*) as order_count')
+            ->groupBy('product_name')
+            ->orderByDesc('total_demanded')
+            ->get();
+
+        $products = DB::table('formulations')
+            ->select('code', 'product_name')
+            ->orderBy('product_name')
+            ->get();
+
+        $customers = $this->getCustomers()->getData(true);
+
+        return response()->json([
+            'orders' => $orders,
+            'customers' => $customers,
+            'finishedStock' => $finishedStock,
+            'finishedLots' => $finishedLots,
+            'demandRanking' => $demandRanking,
+            'products' => $products,
+        ]);
+    }
+
+    public function storeSalesOrder(Request $request)
+    {
+        $validated = $request->validate([
+            'customer_id' => 'nullable|exists:customers,id',
+            'customer_name' => 'required_without:customer_id|string|max:255',
+            'brand_name' => 'nullable|string|max:255',
+            'product_name' => 'required|string|max:255',
+            'quantity' => 'required|numeric|min:0.1',
+            'unit_price' => 'nullable|numeric|min:0',
+            'tax_percent' => 'nullable|numeric|min:0|max:100',
+            'paid_amount' => 'nullable|numeric|min:0',
+            'due_date' => 'nullable|date',
+            'notes' => 'nullable|string|max:500',
+        ]);
+
+        $customer = !empty($validated['customer_id'])
+            ? DB::table('customers')->where('id', $validated['customer_id'])->first()
+            : null;
+
+        if ($customer && $customer->status === 'Suspended') {
+            return response()->json([
+                'error' => "Client '{$customer->name}' is Suspended and cannot place new orders.",
+                'error_ar' => "العميل '{$customer->name}' موقوف حالياً ولا يمكن تسجيل طلبات جديدة له.",
+            ], 422);
+        }
+
+        $customerName = $customer ? $customer->name : trim((string)$validated['customer_name']);
+        $brandName = !empty($validated['brand_name']) ? trim($validated['brand_name']) : ($customer?->brand_name ?? $customerName);
+
+        do {
+            $orderNumber = 'SO-' . date('y') . '-' . random_int(1000, 9999);
+        } while (DB::table('sales_orders')->where('order_number', $orderNumber)->exists());
+
+        $fgItem = DB::table('items')
+            ->where('type', 'finished_good')
+            ->where('name', $validated['product_name'])
+            ->first();
+
+        $unitPrice = (float)($validated['unit_price'] ?? 0);
+        $taxPercent = (float)($validated['tax_percent'] ?? 0);
+        $subtotal = round((float)$validated['quantity'] * $unitPrice, 2);
+        $taxAmount = round(($subtotal * $taxPercent) / 100, 2);
+        $totalAmount = round($subtotal + $taxAmount, 2);
+        $paidAmount = min($totalAmount, max(0, (float)($validated['paid_amount'] ?? 0)));
+
+        $id = DB::table('sales_orders')->insertGetId([
+            'order_number' => $orderNumber,
+            'customer_id' => $customer?->id,
+            'customer_name' => $customerName,
+            'brand_name' => $brandName,
+            'product_name' => trim($validated['product_name']),
+            'item_id' => $fgItem ? $fgItem->id : null,
+            'quantity' => $validated['quantity'],
+            'dispatched_qty' => 0,
+            'unit' => $fgItem ? $fgItem->unit : 'pcs',
+            'unit_price' => $unitPrice,
+            'tax_percent' => $taxPercent,
+            'tax_amount' => $taxAmount,
+            'total_amount' => $totalAmount,
+            'paid_amount' => $paidAmount,
+            'status' => 'Pending',
+            'due_date' => $validated['due_date'] ?? now()->addDays(14)->toDateString(),
+            'notes' => $validated['notes'] ?? null,
+            'created_by' => $request->user()?->id,
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        AuditLogger::log($request, 'sales.created', 'sales_order', $orderNumber, "Created order {$orderNumber} for {$customerName} ({$brandName}: {$validated['quantity']} x {$validated['product_name']})");
+        AuditLogger::clearDashboardCache();
+
+        return response()->json([
+            'success' => true,
+            'message' => "Sales Order {$orderNumber} created for {$customerName}.",
+            'order_number' => $orderNumber,
+            'id' => $id,
+        ], 201);
+    }
+
+    /**
+     * Dispatch Sales Order (Supports Full & Partial FEFO Multi-Lot Delivery + Delivery Notes + Traceability Sync)
+     */
+    public function dispatchSalesOrder($id, Request $request)
+    {
+        $validated = $request->validate([
+            'dispatch_qty' => 'nullable|numeric|min:0.01',
+            'collect_amount' => 'nullable|numeric|min:0',
+            'notes' => 'nullable|string|max:255',
+        ]);
+
+        $actor = $this->actorName($request, 'Warehouse Dispatch');
+        $collectAmt = (float)($validated['collect_amount'] ?? 0);
+
+        $res = DB::transaction(function () use ($id, $validated, $actor, $collectAmt) {
+            $order = DB::table('sales_orders')->where('id', $id)->lockForUpdate()->first();
+            if (!$order) {
+                return ['status' => 404, 'body' => ['error' => 'Sales order not found']];
+            }
+            if ($order->status === 'Dispatched') {
+                return ['status' => 409, 'body' => ['error' => 'Order already fully dispatched']];
+            }
+            if ($order->status === 'Cancelled') {
+                return ['status' => 422, 'body' => ['error' => 'Cannot dispatch a cancelled order']];
+            }
+
+            $alreadyDispatched = (float)($order->dispatched_qty ?? 0);
+            $remainingOrderQty = max(0, round((float)$order->quantity - $alreadyDispatched, 3));
+            if ($remainingOrderQty <= 0.0001) {
+                return ['status' => 409, 'body' => ['error' => 'Order has no remaining quantity to dispatch']];
+            }
+
+            $needed = isset($validated['dispatch_qty'])
+                ? round((float)$validated['dispatch_qty'], 3)
+                : $remainingOrderQty;
+
+            if ($needed > $remainingOrderQty + 0.0001) {
+                return [
+                    'status' => 422,
+                    'body' => [
+                        'error' => "Requested dispatch ({$needed}) exceeds remaining order quantity ({$remainingOrderQty}).",
+                        'error_ar' => "الكمية المطلوب تسليمها ({$needed}) أكبر من المتبقي في الطلب ({$remainingOrderQty}).",
+                    ],
+                ];
+            }
+
+            $today = Carbon::today()->toDateString();
+            $candidateLots = DB::table('lots')
+                ->join('items', 'lots.item_id', '=', 'items.id')
+                ->where('items.type', 'finished_good')
+                ->where('items.name', $order->product_name)
+                ->where('lots.status', 'Approved')
+                ->where('lots.quantity', '>', 0)
+                ->where(function ($q) use ($today) {
+                    $q->whereNull('lots.expiry_date')->orWhere('lots.expiry_date', '>=', $today);
+                })
+                ->orderByRaw('CASE WHEN lots.expiry_date IS NULL THEN 1 ELSE 0 END ASC')
+                ->orderBy('lots.expiry_date', 'asc')
+                ->orderBy('lots.id', 'asc')
+                ->select('lots.*')
+                ->lockForUpdate()
+                ->get();
+
+            $availTotal = round((float)$candidateLots->sum('quantity'), 3);
+            if ($availTotal + 0.0001 < $needed) {
+                return [
+                    'status' => 422,
+                    'body' => [
+                        'error' => "Insufficient Approved stock for '{$order->product_name}' (need {$needed} {$order->unit}, available {$availTotal} {$order->unit}).",
+                        'error_ar' => "الرصيد المتاح غير كافي لـ '{$order->product_name}' — المطلوب {$needed} {$order->unit} والمتاح {$availTotal} {$order->unit}.",
+                    ],
+                ];
+            }
+
+            $remainingToPick = $needed;
+            $allocatedLots = [];
+
+            foreach ($candidateLots as $lot) {
+                if ($remainingToPick <= 0.0001) {
+                    break;
+                }
+                $take = min((float)$lot->quantity, $remainingToPick);
+                $newQty = max(0, round((float)$lot->quantity - $take, 3));
+
+                DB::table('lots')->where('id', $lot->id)->update([
+                    'quantity' => $newQty,
+                    'updated_at' => now(),
+                ]);
+
+                do {
+                    $dnNumber = 'DN-' . date('y') . '-' . random_int(10000, 99999);
+                } while (DB::table('sales_dispatches')->where('dispatch_number', $dnNumber)->exists());
+
+                DB::table('sales_dispatches')->insert([
+                    'dispatch_number' => $dnNumber,
+                    'sales_order_id' => $order->id,
+                    'lot_number' => $lot->lot_number,
+                    'quantity' => $take,
+                    'unit' => $order->unit,
+                    'dispatched_by' => $actor,
+                    'notes' => $validated['notes'] ?? "FEFO shipment for {$order->order_number}",
+                    'dispatched_at' => now(),
+                ]);
+
+                DB::table('inventory_ledger')->insert([
+                    'lot_id' => $lot->id,
+                    'transaction_type' => 'sales_dispatch',
+                    'quantity_change' => -$take,
+                    'running_balance' => $newQty,
+                    'source_document' => "{$order->order_number} ({$dnNumber})",
+                    'user_name' => $actor,
+                    'notes' => "Dispatched {$take} {$order->unit} to {$order->customer_name}",
+                    'created_at' => now(),
+                ]);
+
+                $allocatedLots[] = ['dispatch_number' => $dnNumber, 'lot_number' => $lot->lot_number, 'qty' => $take];
+                $remainingToPick = round($remainingToPick - $take, 3);
+
+                $tr = DB::table('traceability_records')->where('finished_lot', $lot->lot_number)->first();
+                if ($tr) {
+                    $deliv = json_decode($tr->customer_deliveries, true) ?: [];
+                    $deliv[] = [
+                        'doc' => "{$order->order_number} / {$dnNumber}",
+                        'customer' => $order->customer_name,
+                        'qty' => "{$take} {$order->unit}",
+                        'status' => 'Dispatched',
+                        'date' => now()->toDateString(),
+                    ];
+                    DB::table('traceability_records')->where('id', $tr->id)->update([
+                        'customer_deliveries' => json_encode($deliv),
+                        'updated_at' => now(),
+                    ]);
+                }
+            }
+
+            $newDispatchedTotal = round($alreadyDispatched + $needed, 3);
+            $isFullyDispatched = $newDispatchedTotal >= ((float)$order->quantity - 0.0001);
+
+            $existingLots = $order->lot_number ? array_map('trim', explode(',', $order->lot_number)) : [];
+            $mergedLots = array_values(array_unique(array_filter(array_merge($existingLots, array_column($allocatedLots, 'lot_number')))));
+            $lotListStr = implode(', ', $mergedLots);
+
+            $updateOrder = [
+                'dispatched_qty' => $newDispatchedTotal,
+                'status' => $isFullyDispatched ? 'Dispatched' : 'Partially Dispatched',
+                'lot_number' => $lotListStr,
+                'dispatched_at' => now(),
+                'updated_at' => now(),
+            ];
+            if ($collectAmt > 0) {
+                $totalAmt = (float)($order->total_amount ?? 0);
+                $newPaid = $totalAmt > 0
+                    ? min($totalAmt, (float)($order->paid_amount ?? 0) + $collectAmt)
+                    : ((float)($order->paid_amount ?? 0) + $collectAmt);
+                $updateOrder['paid_amount'] = round($newPaid, 2);
+            }
+
+            DB::table('sales_orders')->where('id', $id)->update($updateOrder);
+
+            return [
+                'status' => 200,
+                'orderNumber' => $order->order_number,
+                'dispatchedNow' => $needed,
+                'body' => [
+                    'success' => true,
+                    'message' => "Dispatched {$needed} {$order->unit} for {$order->order_number} from lot(s) {$lotListStr}.",
+                    'lot_number' => $lotListStr,
+                    'dispatched_qty' => $newDispatchedTotal,
+                    'remaining_qty' => max(0, round((float)$order->quantity - $newDispatchedTotal, 3)),
+                    'order_status' => $updateOrder['status'],
+                    'allocated_lots' => $allocatedLots,
+                ],
+            ];
+        });
+
+        if ($res['status'] === 200) {
+            AuditLogger::log($request, 'sales.dispatched', 'sales_order', $res['orderNumber'], "Dispatched {$res['dispatchedNow']} for {$res['orderNumber']} (Lots: {$res['body']['lot_number']})");
+            AuditLogger::clearDashboardCache();
+        }
+
+        return response()->json($res['body'], $res['status']);
+    }
+
+    public function collectSalesPayment($id, Request $request)
+    {
+        $validated = $request->validate([
+            'amount' => 'required|numeric|min:0.01',
+        ]);
+        $amount = round((float)$validated['amount'], 2);
+
+        $res = DB::transaction(function () use ($id, $amount) {
+            $order = DB::table('sales_orders')->where('id', $id)->lockForUpdate()->first();
+            if (!$order) {
+                return ['status' => 404, 'body' => ['error' => 'Sales order not found']];
+            }
+
+            $totalAmt = (float)($order->total_amount ?? 0);
+            $currentPaid = (float)($order->paid_amount ?? 0);
+            if ($totalAmt > 0 && $currentPaid >= $totalAmt) {
+                return ['status' => 422, 'body' => ['error' => "Order {$order->order_number} is already fully paid."]];
+            }
+
+            $newPaid = $totalAmt > 0 ? min($totalAmt, $currentPaid + $amount) : ($currentPaid + $amount);
+            DB::table('sales_orders')->where('id', $id)->update([
+                'paid_amount' => round($newPaid, 2),
+                'updated_at' => now(),
+            ]);
+
+            return [
+                'status' => 200,
+                'orderNumber' => $order->order_number,
+                'body' => [
+                    'success' => true,
+                    'message' => "Collected €{$amount} for order {$order->order_number}.",
+                    'paid_amount' => round($newPaid, 2),
+                ],
+            ];
+        });
+
+        if ($res['status'] === 200) {
+            AuditLogger::log($request, 'sales.payment_collected', 'sales_order', $res['orderNumber'], "Collected €{$amount} on {$res['orderNumber']}");
+        }
+
+        return response()->json($res['body'], $res['status']);
     }
 }

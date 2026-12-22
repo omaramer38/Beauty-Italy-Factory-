@@ -1,950 +1,855 @@
 @verbatim
-// Traceability Component (Forward & Backward Genealogy, Barcode Scanner, Recall Center, Dossier)
-function Traceability({ notify, onOpenScanner, navigate }) {
-  const [data, setData] = useState(null);
+// Stage 6: Clients & Private-Label Brands, Sales Orders, Partial/Full Dispatch, Official Invoices & Lot Traceability
+function Traceability({ notify, navigate, onOpenScanner }) {
+  const { L } = useLang();
+  const [tab, setTab] = useState('sales'); // sales | clients | trace
+  const [salesData, setSalesData] = useState(null);
+  const [traceData, setTraceData] = useState(null);
+  const [lotQuery, setLotQuery] = useState('FG-250415-A');
   const [loading, setLoading] = useState(true);
-  const [searchQuery, setSearchQuery] = useState('');
-  const [selectedLot, setSelectedLot] = useState('FG-250415-A');
-  const [direction, setDirection] = useState('backward'); // 'backward' or 'forward'
-  
-  // Modals
-  const [activeNode, setActiveNode] = useState(null);
-  const [recallModal, setRecallModal] = useState(false);
-  const [barcodeModal, setBarcodeModal] = useState(false);
-  const [dossierModal, setDossierModal] = useState(false);
-  const [quarantined, setQuarantined] = useState(false);
-  const [barcodeInput, setBarcodeInput] = useState('');
-  const [scanStatus, setScanStatus] = useState('');
-  const [cameraActive, setCameraActive] = useState(false);
-  const traceVideoRef = useRef(null);
-  const traceStreamRef = useRef(null);
-  const traceIntervalRef = useRef(null);
 
-  const stopTraceCamera = () => {
-    if (traceStreamRef.current) {
-      traceStreamRef.current.getTracks().forEach(t => t.stop());
-      traceStreamRef.current = null;
-    }
-    if (traceIntervalRef.current) {
-      clearInterval(traceIntervalRef.current);
-      traceIntervalRef.current = null;
-    }
-    setCameraActive(false);
+  const [orderFilter, setOrderFilter] = useState('all');
+  const [orderSearch, setOrderSearch] = useState('');
+  const [page, setPage] = useState(1);
+  const pageSize = 8;
+
+  const [showNewOrder, setShowNewOrder] = useState(false);
+  const [showNewClient, setShowNewClient] = useState(false);
+  const [invoiceOrder, setInvoiceOrder] = useState(null);
+  const [dispatchOrder, setDispatchOrder] = useState(null);
+  const [dispatchQty, setDispatchQty] = useState('');
+  const [collectOrder, setCollectOrder] = useState(null);
+  const [collectAmt, setCollectAmt] = useState('');
+
+  const [clientForm, setClientForm] = useState({
+    name: '',
+    brand_name: '',
+    customer_type: 'Private Label Brand',
+    contact_person: '',
+    phone: '',
+    email: '',
+    address: '',
+    tax_number: '',
+    payment_terms: 'Net 30 Days',
+  });
+
+  const [orderForm, setOrderForm] = useState({
+    customer_id: '',
+    customer_name: '',
+    brand_name: '',
+    product_name: '',
+    quantity: 200,
+    unit_price: 25,
+    tax_percent: 14,
+    payment_mode: 'deposit',
+    deposit_percent: 30,
+    paid_amount: 1710,
+    due_date: new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10),
+    notes: '',
+  });
+
+  const loadSales = async () => {
+    setLoading(true);
+    try {
+      const res = await fetch('/api/v1/sales-orders').then(r => r.json());
+      setSalesData(res);
+      setOrderForm(f => ({
+        ...f,
+        product_name: f.product_name || (res.products?.[0]?.product_name || ''),
+        customer_id: f.customer_id || (res.customers?.[0]?.id ? String(res.customers[0].id) : ''),
+      }));
+    } catch (e) {}
+    setLoading(false);
   };
 
-  const startTraceCamera = () => {
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      alert('Camera API is not supported in this browser.');
+  const loadTrace = async (q) => {
+    try {
+      const res = await fetch(`/api/v1/traceability/${encodeURIComponent(q || lotQuery)}`).then(r => r.json());
+      setTraceData(res);
+    } catch (e) {}
+  };
+
+  useEffect(() => { loadSales(); loadTrace(lotQuery); }, []);
+  useEffect(() => { setPage(1); }, [orderFilter, orderSearch]);
+
+  const recalcPayment = (qty, price, taxPct, mode, pct) => {
+    const sub = Number(qty || 0) * Number(price || 0);
+    const total = Math.round((sub + (sub * Number(taxPct || 0) / 100)) * 100) / 100;
+    if (mode === 'full') return total;
+    if (mode === 'deferred') return 0;
+    return Math.round((total * (Number(pct || 0) / 100)) * 100) / 100;
+  };
+
+  const handleCreateClient = async (e) => {
+    e.preventDefault();
+    const { ok, data: json, errorMsg } = await apiJson('/api/v1/customers', {
+      method: 'POST',
+      body: JSON.stringify(clientForm),
+    });
+    if (!ok) { notify(errorMsg || L('فشل إضافة العميل', 'Failed')); return; }
+    notify(L(`تم تسجيل العميل والبراند "${json.customer?.name}" بنجاح`, 'Client / Brand registered'));
+    setShowNewClient(false);
+    setClientForm({ name: '', brand_name: '', customer_type: 'Private Label Brand', contact_person: '', phone: '', email: '', address: '', tax_number: '', payment_terms: 'Net 30 Days' });
+    if (json.customer?.id) {
+      setOrderForm(f => ({ ...f, customer_id: String(json.customer.id) }));
+    }
+    loadSales();
+  };
+
+  const handleCreateOrder = async (e) => {
+    e.preventDefault();
+    const sub = Number(orderForm.quantity || 0) * Number(orderForm.unit_price || 0);
+    const total = Math.round((sub + (sub * Number(orderForm.tax_percent || 0) / 100)) * 100) / 100;
+    const paid = orderForm.payment_mode === 'full'
+      ? total
+      : (orderForm.payment_mode === 'deferred' ? 0 : Math.min(total, Number(orderForm.paid_amount || 0)));
+
+    const payload = {
+      product_name: orderForm.product_name,
+      quantity: Number(orderForm.quantity),
+      unit_price: Number(orderForm.unit_price),
+      tax_percent: Number(orderForm.tax_percent || 0),
+      paid_amount: paid,
+      due_date: orderForm.due_date || null,
+      notes: orderForm.notes,
+    };
+    if (orderForm.customer_id) {
+      payload.customer_id = Number(orderForm.customer_id);
+    } else {
+      payload.customer_name = orderForm.customer_name;
+      payload.brand_name = orderForm.brand_name;
+    }
+
+    const { ok, data: json, errorMsg } = await apiJson('/api/v1/sales-orders', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    if (!ok) { notify(errorMsg || L('فشل إنشاء الطلب', 'Failed')); return; }
+    notify(L(`تم تسجيل طلب البيع ${json.order_number}`, `Sales order ${json.order_number} created`));
+    setShowNewOrder(false);
+    setOrderForm(f => ({ ...f, customer_name: '', brand_name: '', notes: '' }));
+    loadSales();
+  };
+
+  const openDispatchModal = (order) => {
+    const rem = Math.max(0, Number(order.remaining_qty ?? (Number(order.quantity) - Number(order.dispatched_qty || 0))));
+    const st = (salesData?.finishedStock || []).find(x => x.product_name === order.product_name);
+    const avail = Number(st?.available_qty || 0);
+    const suggested = avail > 0 ? Math.min(rem, avail) : rem;
+    setDispatchOrder(order);
+    setDispatchQty(String(suggested));
+  };
+
+  const handleDispatchSubmit = async (e) => {
+    e.preventDefault();
+    if (!dispatchOrder) return;
+    const { ok, data: json, errorMsg } = await apiJson(`/api/v1/sales-orders/${dispatchOrder.id}/dispatch`, {
+      method: 'POST',
+      body: JSON.stringify({ dispatch_qty: Number(dispatchQty) }),
+    });
+    if (!ok) {
+      notify(errorMsg || L('لا يوجد رصيد منتج تام كافي', 'Insufficient finished stock'));
       return;
     }
-    setScanStatus('Initializing camera...');
-    navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 1280 } } })
-      .then(stream => {
-        traceStreamRef.current = stream;
-        if (traceVideoRef.current) {
-          traceVideoRef.current.srcObject = stream;
-          traceVideoRef.current.play();
-        }
-        setCameraActive(true);
-        setScanStatus('Camera active · Align code in viewfinder');
-
-        const frameCanvas = document.createElement('canvas');
-        traceIntervalRef.current = setInterval(() => {
-          if (traceVideoRef.current && traceVideoRef.current.readyState >= 2) {
-            if ('BarcodeDetector' in window) {
-              if (!window.__traceDetector) {
-                try {
-                  window.__traceDetector = new window.BarcodeDetector({ formats: ['qr_code', 'code_128', 'code_39', 'ean_13', 'data_matrix'] });
-                } catch(e) {}
-              }
-              if (window.__traceDetector) {
-                window.__traceDetector.detect(traceVideoRef.current).then(barcodes => {
-                  if (barcodes.length > 0 && barcodes[0].rawValue) {
-                    stopTraceCamera();
-                    handleScanBarcode(barcodes[0].rawValue);
-                  }
-                }).catch(() => {});
-              }
-            } else if (window.jsQR) {
-              const v = traceVideoRef.current;
-              frameCanvas.width = v.videoWidth || 640;
-              frameCanvas.height = v.videoHeight || 480;
-              const ctx = frameCanvas.getContext('2d');
-              ctx.drawImage(v, 0, 0, frameCanvas.width, frameCanvas.height);
-              const imgData = ctx.getImageData(0, 0, frameCanvas.width, frameCanvas.height);
-              const code = window.jsQR(imgData.data, imgData.width, imgData.height, { inversionAttempts: 'dontInvert' });
-              if (code && code.data) {
-                stopTraceCamera();
-                handleScanBarcode(code.data);
-              }
-            }
-          }
-        }, 250);
-      })
-      .catch(err => {
-        alert('Camera permission denied or camera unavailable.');
-        setCameraActive(false);
-      });
+    notify(L(`تم تسليم ${dispatchQty} ${dispatchOrder.unit} من اللوط ${json.lot_number}`, `Dispatched ${dispatchQty} from ${json.lot_number}`));
+    setDispatchOrder(null);
+    loadSales();
   };
 
-  const handleTraceFileUpload = (e) => {
-    const file = e.target.files && e.target.files[0];
-    if (!file) return;
-    setScanStatus('Scanning document/image...');
-    window.scanFileForCode(
-      file,
-      (scannedCode) => {
-        setScanStatus('Decoded: ' + scannedCode);
-        stopTraceCamera();
-        handleScanBarcode(scannedCode);
-      },
-      (errMsg) => {
-        alert(errMsg || 'Could not find a valid barcode or QR code in file.');
-        setScanStatus('');
-      }
-    );
-  };
-
-  const fetchTrace = (query) => {
-    setLoading(true);
-    fetch(`/api/v1/traceability?query=${encodeURIComponent(query)}`)
-      .then(res => res.json())
-      .then(d => {
-        setData(d);
-        setLoading(false);
-        if (d.record && d.record.finished_lot) {
-          setSelectedLot(d.record.finished_lot);
-        }
-      })
-      .catch(err => {
-        console.error(err);
-        setLoading(false);
-      });
-  };
-
-  useEffect(() => {
-    fetchTrace(selectedLot);
-  }, [selectedLot]);
-
-  const handleSearchSubmit = (e) => {
-    if (e) e.preventDefault();
-    if (searchQuery.trim()) {
-      fetchTrace(searchQuery.trim());
-      if (notify) notify(`Tracing entity: ${searchQuery.trim()}`);
-    }
-  };
-
-  const handleScanBarcode = (code) => {
-    let cleanCode = code;
-    if (typeof code === 'string' && code.includes(':')) {
-      const match = code.match(/(?:LOT|ITEM|BATCH|FORMULA|TRC):([^|;,\n\r]+)/i);
-      if (match && match[1]) {
-        cleanCode = match[1].trim();
-      }
-    }
-    setBarcodeInput(cleanCode);
-    setSearchQuery(cleanCode);
-    fetchTrace(cleanCode);
-    if (notify) notify(`📷 Barcode Scanned: ${cleanCode}`);
-    stopTraceCamera();
-    setBarcodeModal(false);
-  };
-
-  const handleNodeClick = (nodeCode) => {
-    if (!data || !data.nodeDetails) return;
-    const details = data.nodeDetails[nodeCode];
-    if (details) {
-      setActiveNode(details);
-    } else {
-      setActiveNode({
-        code: nodeCode,
-        type: 'System Node',
-        title: nodeCode,
-        status: 'Verified In System',
-        fields: { 'Entity Code': nodeCode, 'Trace Status': 'Conforms to GMP Chain' }
-      });
-    }
-  };
-
-  const handleTriggerRecall = () => {
-    if (!data || !data.record) return;
-    fetch('/api/v1/traceability/recall-hold', {
+  const handleCollectPayment = async (e) => {
+    e.preventDefault();
+    if (!collectOrder) return;
+    const { ok, errorMsg } = await apiJson(`/api/v1/sales-orders/${collectOrder.id}/collect`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        lotNumber: data.record.finished_lot,
-        reason: 'Critical Out-of-Specification Contamination Alert (Simulated / Regulatory Protocol)',
-        authorizedBy: 'Elena Rossi (Head of QA)'
-      })
-    })
-    .then(res => res.json())
-    .then(resData => {
-      setQuarantined(true);
-      setRecallModal(false);
-      if (notify) notify(resData.message);
-    })
-    .catch(err => {
-      if (notify) notify('Recall trigger error: ' + err.message);
+      body: JSON.stringify({ amount: Number(collectAmt) }),
     });
+    if (!ok) { notify(errorMsg || L('فشل تسجيل الدفعة', 'Failed')); return; }
+    notify(L(`تم تحصيل €${Number(collectAmt).toLocaleString()} للطلب ${collectOrder.order_number}`, `Collected €${collectAmt}`));
+    setCollectOrder(null);
+    setCollectAmt('');
+    loadSales();
   };
 
-  if (!data && loading) {
-    return <div style={{ padding: '40px', textAlign: 'center', color: '#64748b' }}>Loading GMP Traceability Genealogy...</div>;
-  }
-
-  const record = (data && data.record) || {};
-  const stats = (data && data.stats) || {};
-  const matchedEntity = (data && data.matchedEntity) || {};
-  const rawMaterials = record.raw_materials || [];
-  const deliveries = record.customer_deliveries || [];
-  const recallAnalysis = (data && data.recallAnalysis) || {};
-
-  const isNodeMatched = (code) => {
-    if (!searchQuery) return false;
-    return (code || '').toLowerCase().includes(searchQuery.toLowerCase().trim());
+  const handleRecallHold = async () => {
+    const { ok, errorMsg } = await apiJson('/api/v1/traceability/recall-hold', {
+      method: 'POST',
+      body: JSON.stringify({ lotNumber: lotQuery, reason: 'Manual QA Traceability Hold' }),
+    });
+    if (!ok) { notify(errorMsg || L('فشل تفعيل الحجز', 'Failed')); return; }
+    notify(L(`تم تفعيل حجز الاستدعاء على ${lotQuery}`, `Recall hold activated on ${lotQuery}`));
+    loadTrace(lotQuery);
   };
+
+  if (loading || !salesData) return <Loader text={L('جاري تحميل المبيعات والعملاء والتتبع...', 'Loading clients, sales & traceability...')}/>;
+
+  const orders = salesData.orders || [];
+  const customers = salesData.customers || [];
+  const finishedStock = salesData.finishedStock || [];
+  const finishedLots = salesData.finishedLots || [];
+  const demand = salesData.demandRanking || [];
+
+  const totalSalesVal = orders.reduce((s, o) => s + Number(o.total_amount || 0), 0);
+  const totalCollectedVal = orders.reduce((s, o) => s + Number(o.paid_amount || 0), 0);
+  const totalRemainingVal = Math.max(0, totalSalesVal - totalCollectedVal);
+  const totalOrderedQty = orders.reduce((s, o) => s + Number(o.quantity || 0), 0);
+  const totalDispatchedQty = orders.reduce((s, o) => s + Number(o.dispatched_qty ?? (o.status === 'Dispatched' ? o.quantity : 0)), 0);
+
+  const filteredOrders = orders.filter(o => {
+    const q = orderSearch.toLowerCase();
+    const matchSearch = !q || `${o.order_number} ${o.customer_name} ${o.brand_name || ''} ${o.product_name}`.toLowerCase().includes(q);
+    if (!matchSearch) return false;
+    const remaining = Math.max(0, Number(o.total_amount || 0) - Number(o.paid_amount || 0));
+    if (orderFilter === 'pending') return o.status === 'Pending' || o.status === 'Partially Dispatched';
+    if (orderFilter === 'dispatched') return o.status === 'Dispatched';
+    if (orderFilter === 'unpaid') return remaining > 0.01;
+    return true;
+  });
+
+  const totalPages = Math.max(1, Math.ceil(filteredOrders.length / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const pagedOrders = filteredOrders.slice((safePage - 1) * pageSize, safePage * pageSize);
+
+  const modalSub = Math.round(Number(orderForm.quantity || 0) * Number(orderForm.unit_price || 0) * 100) / 100;
+  const modalTax = Math.round((modalSub * Number(orderForm.tax_percent || 0) / 100) * 100) / 100;
+  const modalTotal = Math.round((modalSub + modalTax) * 100) / 100;
+  const modalPaid = orderForm.payment_mode === 'full' ? modalTotal : (orderForm.payment_mode === 'deferred' ? 0 : Math.min(modalTotal, Number(orderForm.paid_amount || 0)));
+  const modalRemaining = Math.max(0, Math.round((modalTotal - modalPaid) * 100) / 100);
 
   return (
-    <div>
-      {/* Header */}
-      <div className="page-header">
+    <div className="page">
+      <div className="page-head">
         <div>
-          <div className="eyebrow">GMP TRACEABILITY MATRIX · FORWARD & BACKWARD GENEALOGY</div>
-          <h1>Full Lot Traceability Chain</h1>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '4px', flexWrap: 'wrap' }}>
-            <select 
-              style={{ height: '32px', fontWeight: 'bold', fontSize: '12px', border: '1px solid #cbd5e1', borderRadius: '6px', padding: '0 8px', background: 'white' }}
-              value={selectedLot}
-              onChange={e => {
-                setSelectedLot(e.target.value);
-                setSearchQuery(e.target.value);
-              }}
-            >
-              {data && data.allRecords && data.allRecords.map(r => (
-                <option key={r.finished_lot} value={r.finished_lot}>
-                  {r.finished_lot} — {r.product_name} ({r.units} units)
-                </option>
-              ))}
-            </select>
-
-            <Status type={quarantined ? 'danger' : 'approved'}>
-              {quarantined ? '🚨 Emergency Quarantine Recall Active' : 'GMP Certified Audit Chain'}
-            </Status>
-
-            {matchedEntity.type && (
-              <span style={{ fontSize: '10px', background: '#e0e7ff', color: '#4338ca', padding: '3px 8px', borderRadius: '4px', fontWeight: 600 }}>
-                Active Trace: {matchedEntity.type}
-              </span>
-            )}
-          </div>
+          <span className="eyebrow">{L('المرحلة ٦ من ٦ · التصنيع للغير والمبيعات', 'STAGE 6 OF 6 · BRAND CLIENTS & DISPATCH')}</span>
+          <h1>{L('العملاء والبراندات والفواتير والتتبع', 'Brands, Sales Invoices & Traceability')}</h1>
+          <p>{L('إدارة براندات المصنع، متابعة المطلوب والمُسلّم والمتبقي لكل عميل، وإصدار فواتير PDF رسمية باللوجو.', 'Track private-label clients, ordered vs delivered quantities, issue official logo invoices, and trace lots.')}</p>
         </div>
-
-        <div className="header-actions">
-          <Button variant="secondary" icon="search" onClick={() => setBarcodeModal(true)}>
-            📷 Scan Barcode (مسح الباركود)
-          </Button>
-          <Button variant="danger" icon="alert" onClick={() => setRecallModal(true)}>
-            🚨 Simulate Recall (محاكاة سحب المنتج)
-          </Button>
-          <Button variant="secondary" icon="file" onClick={() => setDossierModal(true)}>
-            📑 Official Dossier (ملف التتبع)
-          </Button>
+        <div className="head-actions">
+          <button className={`btn-ghost ${tab === 'sales' ? 'active' : ''}`} onClick={() => setTab('sales')}>{L('الطلبيات والفواتير', 'Orders & Invoices')} ({orders.length})</button>
+          <button className={`btn-ghost ${tab === 'clients' ? 'active' : ''}`} onClick={() => setTab('clients')}>{L('العملاء والبراندات', 'Clients & Brands')} ({customers.length})</button>
+          <button className={`btn-ghost ${tab === 'trace' ? 'active' : ''}`} onClick={() => setTab('trace')}>{L('شجرة التتبع', 'Genealogy Tree')}</button>
+          <button className="btn-ghost" onClick={() => setShowNewClient(true)}>+ {L('عميل / براند', 'New Brand')}</button>
+          <button className="btn-primary" onClick={() => setShowNewOrder(true)}>+ {L('طلبية تصنيع / بيع', 'New Order')}</button>
         </div>
       </div>
 
-      {/* Search, Barcode & Direction Control Bar */}
-      <div className="section-card" style={{ marginBottom: '14px', padding: '12px 16px' }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '14px', flexWrap: 'wrap' }}>
-          
-          {/* Search Box */}
-          <form onSubmit={handleSearchSubmit} style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: 1, minWidth: '320px' }}>
-            <div style={{ position: 'relative', flex: 1 }}>
-              <input 
-                type="text" 
-                placeholder="🔍 Search or scan any Barcode, Lot #, PO, MO, or Customer (e.g. GLY-8821-IT, NIA-24091, FG-250415-A)..."
-                value={searchQuery}
-                onChange={e => setSearchQuery(e.target.value)}
-                style={{ width: '100%', height: '36px', border: '1px solid #cbd5e1', borderRadius: '6px', padding: '0 12px', fontSize: '11px', background: '#f8fafc' }}
-              />
-              {searchQuery && (
-                <button 
-                  type="button" 
-                  onClick={() => { setSearchQuery(''); fetchTrace(selectedLot); }}
-                  style={{ position: 'absolute', right: '8px', top: '9px', background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer', fontWeight: 'bold' }}
-                >
-                  ✕
-                </button>
-              )}
-            </div>
-            <Button variant="primary" type="submit" style={{ height: '36px', fontSize: '11px' }}>
-              Search
-            </Button>
-          </form>
+      <CycleBar currentPage="trace" navigate={navigate}/>
 
-          {/* Direction Mode Segmented Switch */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', background: '#f1f5f9', padding: '3px', borderRadius: '8px' }}>
-            <button
-              type="button"
-              onClick={() => setDirection('backward')}
-              style={{
-                padding: '6px 12px',
-                fontSize: '11px',
-                fontWeight: 600,
-                borderRadius: '6px',
-                border: 'none',
-                background: direction === 'backward' ? 'white' : 'transparent',
-                color: direction === 'backward' ? '#1e293b' : '#64748b',
-                boxShadow: direction === 'backward' ? '0 1px 3px rgba(0,0,0,0.1)' : 'none',
-                cursor: 'pointer'
-              }}
-            >
-              ⬅️ Backward Tracing (من السوق للمورد)
-            </button>
-            <button
-              type="button"
-              onClick={() => setDirection('forward')}
-              style={{
-                padding: '6px 12px',
-                fontSize: '11px',
-                fontWeight: 600,
-                borderRadius: '6px',
-                border: 'none',
-                background: direction === 'forward' ? 'white' : 'transparent',
-                color: direction === 'forward' ? '#1e293b' : '#64748b',
-                boxShadow: direction === 'forward' ? '0 1px 3px rgba(0,0,0,0.1)' : 'none',
-                cursor: 'pointer'
-              }}
-            >
-              ➡️ Forward Tracing (من المادة للأسواق)
-            </button>
-          </div>
-
-        </div>
-
-        {/* Quick Test Barcode Pills */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginTop: '10px', flexWrap: 'wrap' }}>
-          <span style={{ fontSize: '10px', fontWeight: 700, color: '#64748b', textTransform: 'uppercase' }}>Quick Scan Test:</span>
-          <button type="button" className="barcode-pill" onClick={() => handleScanBarcode('FG-250415-A')}>🏷️ FG-250415-A (Cream)</button>
-          <button type="button" className="barcode-pill" onClick={() => handleScanBarcode('GLY-8821-IT')}>🏷️ GLY-8821-IT (Glycerin - Shared)</button>
-          <button type="button" className="barcode-pill" onClick={() => handleScanBarcode('NIA-24091')}>🏷️ NIA-24091 (Niacinamide)</button>
-          <button type="button" className="barcode-pill" onClick={() => handleScanBarcode('PO-2025-0189')}>🏷️ PO-2025-0189 (Supplier)</button>
-          <button type="button" className="barcode-pill" onClick={() => handleScanBarcode('DN-2025-1184')}>🏷️ DN-2025-1184 (Customer)</button>
-          <button type="button" className="barcode-pill" onClick={() => handleScanBarcode('FG-250398-B')}>🏷️ FG-250398-B (Serum)</button>
-          <button type="button" className="barcode-pill" onClick={() => handleScanBarcode('FG-250416-C')}>🏷️ FG-250416-C (Micellar)</button>
-        </div>
-      </div>
-
-      {/* Executive KPI Stats Bar */}
-      <div className="trace-stats-grid">
-        <div className="trace-stat-card">
-          <span>Traced Raw Materials</span>
-          <strong>{stats.materialsTraced || rawMaterials.length} Active Lots</strong>
-          <small>European Pharmacopoeia Grade</small>
-        </div>
-        <div className="trace-stat-card">
-          <span>Production Order (MO)</span>
-          <strong>{record.production_order || 'MO-2025-0415'}</strong>
-          <small>Cleanroom Suite Grade D</small>
-        </div>
-        <div className="trace-stat-card">
-          <span>Packaged Commercial Units</span>
-          <strong>{stats.finishedUnits || '18,400'} Units</strong>
-          <small>Expiry: 36 Months Stability</small>
-        </div>
-        <div className="trace-stat-card">
-          <span>Customer Deliveries</span>
-          <strong>{stats.customersImpacted || deliveries.length} Destinations</strong>
-          <small>Delivered & In-Transit</small>
-        </div>
-        <div className="trace-stat-card">
-          <span>Batch Commercial Value</span>
-          <strong style={{ color: '#059669' }}>{stats.batchValueEur || '€ 460,000'}</strong>
-          <small>Full Chain Audited & Locked</small>
-        </div>
-      </div>
-
-      {/* Interactive Flow Map Canvas */}
-      <div className="section-card trace-canvas" style={{ padding: 0, overflow: 'hidden' }}>
-        
-        {/* Map Sub-Header */}
-        <div className="trace-toolbar">
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <span style={{ fontSize: '12px', fontWeight: 700, color: '#1e293b' }}>
-              Genealogy Matrix: {record.product_name}
-            </span>
-            <span style={{ fontSize: '10px', color: '#64748b' }}>
-              (Click on ANY card below for deep lot inspection & attached COA)
-            </span>
-          </div>
-          <div style={{ fontSize: '10px', fontWeight: 600, color: '#4f46e5' }}>
-            Mode: {direction === 'backward' ? 'Market ➔ Supply Chain (Reverse Audit)' : 'Supply Chain ➔ Market (Forward Distribution)'}
-          </div>
-        </div>
-
-        {/* SVG Connecting Flow Lines & Interactive Nodes */}
-        <div className="trace-map" style={{ minHeight: '440px' }}>
-          <svg viewBox="0 0 1200 440" preserveAspectRatio="none">
-            <path d="M105 220 C150 220 150 85 220 85 M105 220 C150 220 150 355 220 355 M315 85 C355 85 360 220 420 220 M315 355 C355 355 360 220 420 220 M515 220H620 M715 220H820 M915 220 C970 220 965 85 1020 85 M915 220 C970 220 965 355 1020 355"/>
-          </svg>
-
-          {/* Col 0: Supplier PO */}
-          <div 
-            className={`trace-node node-col-0 node-y-1 ${isNodeMatched(record.supplier_po) ? 'matched' : ''}`}
-            onClick={() => handleNodeClick(record.supplier_po)}
-            title="Click to view Supplier PO Details & Audit Slip"
-          >
-            <div className="trace-icon"><Icon name="file"/></div>
+      {tab === 'clients' ? (
+        <div className="card card-pad">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14, flexWrap: 'wrap', gap: 10 }}>
             <div>
-              <small>SUPPLIER PO</small>
-              <strong>{record.supplier_po}</strong>
-              <p>{record.supplier_name ? record.supplier_name.split('&')[0] : 'Supplier'}</p>
+              <h3 style={{ fontSize: 15, fontWeight: 800 }}>{L('سجل عملاء المصنع والبراندات (Private Label & Retail)', 'Factory Clients & Private-Label Brands Ledger')}</h3>
+              <span style={{ fontSize: 12, color: 'var(--stone-500)' }}>{L('يعرض إجمالي الكميات المطلوبة، المستلمة فعلياً، المتبقية، والحساب المالي لكل عميل.', 'Live summary of ordered, delivered, remaining quantities, and receivables per brand.')}</span>
             </div>
+            <button className="btn-primary" onClick={() => setShowNewClient(true)}>+ {L('إضافة عميل / براند جديد', 'Add Brand / Client')}</button>
           </div>
 
-          {/* Col 1: Raw Materials (Top & Bottom) */}
-          {rawMaterials.length > 0 && (
-            <div 
-              className={`trace-node node-col-1 node-y-0 ${isNodeMatched(rawMaterials[0].lot) ? 'matched' : ''}`}
-              onClick={() => handleNodeClick(rawMaterials[0].lot)}
-              title="Click to inspect Raw Material Lot & Test Specs"
-            >
-              <div className="trace-icon"><Icon name="boxes"/></div>
-              <div>
-                <small>RAW LOT · INGREDIENT</small>
-                <strong>{rawMaterials[0].lot}</strong>
-                <p>{rawMaterials[0].name ? rawMaterials[0].name.split('(')[0] : 'Raw Lot'} ({rawMaterials[0].qty})</p>
-              </div>
-            </div>
-          )}
-
-          {rawMaterials.length > 1 && (
-            <div 
-              className={`trace-node node-col-1 node-y-2 ${isNodeMatched(rawMaterials[1].lot) ? 'matched' : ''}`}
-              onClick={() => handleNodeClick(rawMaterials[1].lot)}
-              title="Click to inspect Raw Material Lot & Test Specs"
-            >
-              <div className="trace-icon"><Icon name="boxes"/></div>
-              <div>
-                <small>RAW LOT · INGREDIENT</small>
-                <strong>{rawMaterials[1].lot}</strong>
-                <p>{rawMaterials[1].name ? rawMaterials[1].name.split('(')[0] : 'Raw Lot'} ({rawMaterials[1].qty})</p>
-              </div>
-            </div>
-          )}
-
-          {/* Col 2: Production MO */}
-          <div 
-            className={`trace-node node-col-2 node-y-1 ${isNodeMatched(record.production_order) ? 'matched' : ''}`}
-            onClick={() => handleNodeClick(record.production_order)}
-            title="Click to view Production Order & eBMR electronic record"
-          >
-            <div className="trace-icon"><Icon name="scale"/></div>
-            <div>
-              <small>PRODUCTION MO</small>
-              <strong>{record.production_order}</strong>
-              <p>Line L01 · 1,000 kg Batch</p>
-            </div>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>{L('العميل / البراند', 'Client & Brand')}</th>
+                  <th>{L('النوع والتواصل', 'Type & Contact')}</th>
+                  <th>{L('الطلبيات', 'Orders')}</th>
+                  <th>{L('إجمالي المطلوب', 'Ordered Qty')}</th>
+                  <th>{L('تم استلامه', 'Delivered')}</th>
+                  <th>{L('المتبقي', 'Remaining')}</th>
+                  <th>{L('إجمالي الفواتير', 'Billed')}</th>
+                  <th>{L('المدفوع / المتبقي', 'Paid / Due')}</th>
+                  <th>{L('إجراء', 'Actions')}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {customers.length === 0 ? (
+                  <tr><td colSpan="9" style={{ textAlign: 'center', color: 'var(--stone-400)', padding: 24 }}>{L('لا يوجد عملاء مسجلون بعد', 'No clients recorded yet')}</td></tr>
+                ) : customers.map(c => (
+                  <tr key={c.id}>
+                    <td>
+                      <strong>{c.name}</strong>
+                      {c.brand_name && <div style={{ fontSize: 11, color: 'var(--emerald-dark)', fontWeight: 700 }}>{c.brand_name}</div>}
+                      <div style={{ fontSize: 10.5, color: 'var(--stone-400)' }}><code>{c.code}</code></div>
+                    </td>
+                    <td style={{ fontSize: 12 }}>
+                      <span className="badge badge-neutral">{c.customer_type}</span>
+                      <div style={{ color: 'var(--stone-500)', marginTop: 3 }}>{c.contact_person || '-'} · {c.phone || ''}</div>
+                    </td>
+                    <td><span className="badge">{c.orders_count}</span></td>
+                    <td><strong>{Number(c.total_ordered_qty).toLocaleString()}</strong></td>
+                    <td style={{ color: 'var(--emerald-dark)', fontWeight: 700 }}>{Number(c.total_dispatched_qty).toLocaleString()}</td>
+                    <td style={{ color: c.remaining_qty > 0 ? 'var(--amber-dark)' : 'var(--stone-400)', fontWeight: c.remaining_qty > 0 ? 700 : 400 }}>{Number(c.remaining_qty).toLocaleString()}</td>
+                    <td><strong>€{Number(c.total_billed).toLocaleString()}</strong></td>
+                    <td style={{ fontSize: 12 }}>
+                      <div style={{ color: 'var(--emerald-dark)', fontWeight: 700 }}>€{Number(c.total_paid).toLocaleString()}</div>
+                      {c.balance_due > 0 && <div style={{ color: 'var(--rose-dark)', fontWeight: 700 }}>{L('باقي:', 'Due:')} €{Number(c.balance_due).toLocaleString()}</div>}
+                    </td>
+                    <td>
+                      <button
+                        className="btn-ghost"
+                        style={{ height: 30, fontSize: 11 }}
+                        onClick={() => { setOrderSearch(c.name); setTab('sales'); }}
+                      >
+                        {L('عرض طلبياته', 'View Orders')}
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
-
-          {/* Col 3: Bulk Batch Approved */}
-          <div 
-            className={`trace-node node-col-3 node-y-1 ${isNodeMatched(record.bulk_batch) ? 'matched' : ''}`}
-            onClick={() => handleNodeClick(record.bulk_batch)}
-            title="Click to view Bulk Batch & Tank QA parameters"
-          >
-            <div className="trace-icon"><Icon name="shield"/></div>
-            <div>
-              <small>BULK BATCH (TANK)</small>
-              <strong>{record.bulk_batch}</strong>
-              <p>QA Approved Base</p>
-            </div>
-          </div>
-
-          {/* Col 4: Finished Lot */}
-          <div 
-            className={`trace-node node-col-4 node-y-1 ${quarantined ? 'quarantined' : ''} ${isNodeMatched(record.finished_lot) ? 'matched' : ''}`}
-            onClick={() => handleNodeClick(record.finished_lot)}
-            title="Click to view Commercial Finished Lot Specifications"
-          >
-            <div className="trace-icon"><Icon name="shield"/></div>
-            <div>
-              <small>FINISHED LOT (COMMERCIAL)</small>
-              <strong>{record.finished_lot}</strong>
-              <p>{stats.finishedUnits || '18,400'} units {quarantined ? '⚠️ QUARANTINE' : '✓ Released'}</p>
-            </div>
-          </div>
-
-          {/* Col 5: Customer Deliveries (Top & Bottom) */}
-          {deliveries.length > 0 && (
-            <div 
-              className={`trace-node node-col-5 node-y-0 ${isNodeMatched(deliveries[0].doc) ? 'matched' : ''}`}
-              onClick={() => handleNodeClick(deliveries[0].doc)}
-              title="Click to view Delivery Note & Courier Dispatch"
-            >
-              <div className="trace-icon"><Icon name="arrow"/></div>
-              <div>
-                <small>OUTBOUND DELIVERY</small>
-                <strong>{deliveries[0].doc}</strong>
-                <p>{deliveries[0].customer} ({deliveries[0].qty})</p>
-              </div>
-            </div>
-          )}
-
-          {deliveries.length > 1 && (
-            <div 
-              className={`trace-node node-col-5 node-y-2 ${isNodeMatched(deliveries[1].doc) ? 'matched' : ''}`}
-              onClick={() => handleNodeClick(deliveries[1].doc)}
-              title="Click to view Delivery Note & Courier Dispatch"
-            >
-              <div className="trace-icon"><Icon name="arrow"/></div>
-              <div>
-                <small>OUTBOUND DELIVERY</small>
-                <strong>{deliveries[1].doc}</strong>
-                <p>{deliveries[1].customer} ({deliveries[1].qty})</p>
-              </div>
-            </div>
-          )}
-
         </div>
-      </div>
+      ) : tab === 'sales' ? (
+        <>
+          {/* Financial & Volume KPIs */}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: 12, marginBottom: 16 }}>
+            <div className="card" style={{ padding: '14px 16px' }}>
+              <div style={{ fontSize: 11, color: 'var(--stone-500)' }}>{L('إجمالي المبيعات', 'Total Billed')}</div>
+              <div style={{ fontSize: 20, fontWeight: 800, marginTop: 4 }}>€{totalSalesVal.toLocaleString()}</div>
+            </div>
+            <div className="card" style={{ padding: '14px 16px' }}>
+              <div style={{ fontSize: 11, color: 'var(--stone-500)' }}>{L('إجمالي المحصّل (الكاش)', 'Collected')}</div>
+              <div style={{ fontSize: 20, fontWeight: 800, color: 'var(--emerald-dark)', marginTop: 4 }}>€{totalCollectedVal.toLocaleString()}</div>
+            </div>
+            <div className="card" style={{ padding: '14px 16px' }}>
+              <div style={{ fontSize: 11, color: 'var(--stone-500)' }}>{L('المديونية عند العملاء', 'Receivables')}</div>
+              <div style={{ fontSize: 20, fontWeight: 800, color: totalRemainingVal > 0 ? 'var(--rose-dark)' : 'var(--stone-400)', marginTop: 4 }}>€{totalRemainingVal.toLocaleString()}</div>
+            </div>
+            <div className="card" style={{ padding: '14px 16px' }}>
+              <div style={{ fontSize: 11, color: 'var(--stone-500)' }}>{L('المُسلّم من إجمالي المطلوب', 'Delivered / Ordered')}</div>
+              <div style={{ fontSize: 18, fontWeight: 800, color: 'var(--gold-dark)', marginTop: 4 }}>{totalDispatchedQty.toLocaleString()} / {totalOrderedQty.toLocaleString()}</div>
+            </div>
+          </div>
 
-      {/* MODAL 1: Node Drill-Down & Verification Dossier */}
-      {activeNode && (
-        <div className="modal-overlay" onClick={() => setActiveNode(null)}>
-          <div className="modal" style={{ maxWidth: '580px' }} onClick={e => e.stopPropagation()}>
-            <div className="modal-header">
-              <div>
-                <div style={{ fontSize: '9px', fontWeight: 700, color: '#4f46e5', textTransform: 'uppercase' }}>
-                  {activeNode.type}
-                </div>
-                <h2 style={{ fontSize: '15px' }}>{activeNode.code} · {activeNode.title}</h2>
+          {/* Finished Stock + Demand Summary */}
+          <div className="erp-grid-equal" style={{ marginBottom: 16 }}>
+            <div className="card card-pad">
+              <h3 style={{ fontSize: 15, fontWeight: 800, marginBottom: 10 }}>{L('رصيد المنتج التام الجاهز للتسليم', 'Finished Goods Ready for Dispatch')}</h3>
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>{L('المنتج', 'Product')}</th>
+                      <th>{L('الكمية المتاحة', 'Available')}</th>
+                      <th>{L('عدد اللوتات', 'Lots')}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {finishedStock.length === 0 ? (
+                      <tr><td colSpan="3" style={{ textAlign: 'center', color: 'var(--stone-400)' }}>{L('لا يوجد منتج تام — أفرج عن تشغيلة من الجودة', 'No finished stock yet')}</td></tr>
+                    ) : finishedStock.map(s => (
+                      <tr key={s.product_name}>
+                        <td><strong>{s.product_name}</strong></td>
+                        <td><strong style={{ color: 'var(--emerald-dark)' }}>{Number(s.available_qty).toLocaleString()} {s.unit || 'pcs'}</strong></td>
+                        <td><span className="badge badge-neutral">{s.lot_count}</span></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
-              <button className="icon-button" onClick={() => setActiveNode(null)}><Icon name="close"/></button>
             </div>
 
-            <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-              
-              {/* Status Banner */}
-              <div style={{ background: '#ecfdf5', border: '1px solid #a7f3d0', borderRadius: '6px', padding: '10px 14px', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                <span style={{ fontSize: '11px', fontWeight: 700, color: '#065f46' }}>
-                  Status: {activeNode.status}
-                </span>
-                <span style={{ fontSize: '10px', color: '#047857', fontWeight: 600 }}>
-                  GMP 21 CFR Part 11 Compliant ✓
-                </span>
+            <div className="card card-pad">
+              <h3 style={{ fontSize: 15, fontWeight: 800, marginBottom: 10 }}>{L('ترتيب الطلب حسب المنتجات', 'Product Demand Ranking')}</h3>
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>{L('المنتج', 'Product')}</th>
+                      <th>{L('المطلوب', 'Demanded')}</th>
+                      <th>{L('المُسلّم', 'Delivered')}</th>
+                      <th>{L('الطلبات', 'Orders')}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {demand.map((d, i) => (
+                      <tr key={d.product_name}>
+                        <td><strong>{d.product_name}</strong> {i === 0 ? '🔥' : ''}</td>
+                        <td><strong>{Number(d.total_demanded).toLocaleString()}</strong></td>
+                        <td style={{ color: 'var(--emerald-dark)', fontWeight: 700 }}>{Number(d.total_dispatched || 0).toLocaleString()}</td>
+                        <td><span className="badge badge-neutral">{d.order_count}</span></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
+            </div>
+          </div>
 
-              {/* Metadata Key-Value Grid */}
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr', gap: '8px', background: '#f8fafc', padding: '12px', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
-                {activeNode.fields && Object.entries(activeNode.fields).map(([k, v]) => (
-                  <div key={k} style={{ display: 'flex', justifyContent: 'space-between', padding: '4px 0', borderBottom: '1px solid #f1f5f9', fontSize: '11px' }}>
-                    <span style={{ color: '#64748b', fontWeight: 600 }}>{k}:</span>
-                    <strong style={{ color: '#0f172a', textAlign: 'right', maxWidth: '340px' }}>{v}</strong>
-                  </div>
+          {/* Sales Orders & Invoices Table */}
+          <div className="card card-pad">
+            <div className="filter-toolbar">
+              <div className="filter-pills">
+                {[
+                  ['all', `${L('الكل', 'All')} (${orders.length})`],
+                  ['pending', L('تحت التسليم / جزئي', 'Open / Partial')],
+                  ['dispatched', L('مكتمل التسليم', 'Fully Dispatched')],
+                  ['unpaid', L('عليه متبقي مالي', 'Has Balance')],
+                ].map(([k, lbl]) => (
+                  <button key={k} className={`btn-ghost ${orderFilter === k ? 'active' : ''}`} onClick={() => setOrderFilter(k)}>{lbl}</button>
                 ))}
               </div>
+              <input
+                className="erp-input"
+                placeholder={L('بحث بالعميل أو البراند أو المنتج أو رقم الطلب...', 'Search client, brand, product, order #...')}
+                value={orderSearch}
+                onChange={e => setOrderSearch(e.target.value)}
+                style={{ minWidth: 250 }}
+              />
+            </div>
 
-              {/* Attached Documentation */}
-              {activeNode.coaAvailable && (
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', background: '#eef2ff', padding: '10px 14px', borderRadius: '6px', border: '1px solid #c7d2fe' }}>
-                  <div>
-                    <div style={{ fontSize: '11px', fontWeight: 700, color: '#3730a3' }}>Official Attached Document:</div>
-                    <div style={{ fontSize: '10px', color: '#4338ca', fontFamily: 'monospace' }}>{activeNode.coaFilename}</div>
-                  </div>
-                  <Button variant="secondary" icon="file" onClick={() => notify(`Opening ${activeNode.coaFilename}...`)}>
-                    View Document
-                  </Button>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>{L('رقم الطلب', 'Order #')}</th>
+                    <th>{L('العميل / البراند', 'Client / Brand')}</th>
+                    <th>{L('المنتج', 'Product')}</th>
+                    <th>{L('المطلوب / المُسلّم / الباقي', 'Ord / Del / Rem')}</th>
+                    <th>{L('المالي (إجمالي / مدفوع)', 'Financials')}</th>
+                    <th>{L('الحالة', 'Status')}</th>
+                    <th>{L('إجراءات وفواتير', 'Actions & Invoice')}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {pagedOrders.map(o => {
+                    const total = Number(o.total_amount || 0);
+                    const paid = Number(o.paid_amount || 0);
+                    const remMoney = Math.max(0, Math.round((total - paid) * 100) / 100);
+                    const ordQty = Number(o.quantity || 0);
+                    const delQty = Number(o.dispatched_qty ?? (o.status === 'Dispatched' ? ordQty : 0));
+                    const remQty = Math.max(0, Math.round((ordQty - delQty) * 1000) / 1000);
+                    const pct = ordQty > 0 ? Math.min(100, Math.round((delQty / ordQty) * 100)) : 0;
+
+                    return (
+                    <tr key={o.id}>
+                      <td><strong>{o.order_number}</strong></td>
+                      <td>
+                        <strong>{o.customer_name}</strong>
+                        {o.brand_name && <div style={{ fontSize: 11, color: 'var(--emerald-dark)', fontWeight: 700 }}>{o.brand_name}</div>}
+                      </td>
+                      <td>{o.product_name}</td>
+                      <td style={{ minWidth: 150 }}>
+                        <div style={{ fontSize: 12 }}>
+                          <strong>{ordQty.toLocaleString()}</strong> · <span style={{ color: 'var(--emerald-dark)', fontWeight: 700 }}>{delQty.toLocaleString()}</span> · <span style={{ color: remQty > 0 ? 'var(--amber-dark)' : 'var(--stone-400)', fontWeight: 700 }}>{remQty.toLocaleString()}</span> {o.unit}
+                        </div>
+                        <div style={{ height: 5, background: 'var(--stone-150)', borderRadius: 4, overflow: 'hidden', marginTop: 4 }}>
+                          <div style={{ width: `${pct}%`, height: '100%', background: pct >= 100 ? 'var(--emerald)' : 'var(--gold)' }}/>
+                        </div>
+                      </td>
+                      <td style={{ fontSize: 12 }}>
+                        <div><strong>€{total.toLocaleString()}</strong></div>
+                        <div style={{ color: 'var(--emerald-dark)' }}>{L('مدفوع:', 'Paid:')} €{paid.toLocaleString()}</div>
+                        {remMoney > 0 && <div style={{ color: 'var(--rose-dark)', fontWeight: 700 }}>{L('باقي:', 'Due:')} €{remMoney.toLocaleString()}</div>}
+                      </td>
+                      <td>
+                        <Status type={o.status === 'Dispatched' ? 'approved' : (o.status === 'Partially Dispatched' ? 'info' : 'warning')}>{o.status}</Status>
+                        {o.lot_number && <div style={{ fontSize: 10, color: 'var(--stone-500)', marginTop: 2 }}>{o.lot_number}</div>}
+                      </td>
+                      <td>
+                        <div className="td-actions">
+                          <button className="btn-ghost" style={{ height: 30, padding: '0 9px', fontSize: 11 }} onClick={() => setInvoiceOrder(o)}>
+                            📄 {L('الفاتورة PDF', 'Invoice')}
+                          </button>
+                          {remMoney > 0 && (
+                            <button className="btn-ghost" style={{ height: 30, padding: '0 9px', fontSize: 11 }} onClick={() => { setCollectOrder(o); setCollectAmt(String(remMoney)); }}>
+                              {L('تحصيل', 'Collect')}
+                            </button>
+                          )}
+                          {o.status !== 'Dispatched' && o.status !== 'Cancelled' && (
+                            <button className="btn-primary" style={{ height: 30, padding: '0 10px', fontSize: 11 }} onClick={() => openDispatchModal(o)}>
+                              {L('صرف وتسليم', 'Dispatch')}
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            {totalPages > 1 && (
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border)', fontSize: 12 }}>
+                <span style={{ color: 'var(--stone-500)' }}>{L(`صفحة ${safePage} من ${totalPages}`, `Page ${safePage} of ${totalPages}`)}</span>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <button className="btn-ghost" disabled={safePage <= 1} onClick={() => setPage(p => Math.max(1, p - 1))}>{L('← السابق', '← Prev')}</button>
+                  <button className="btn-ghost" disabled={safePage >= totalPages} onClick={() => setPage(p => Math.min(totalPages, p + 1))}>{L('التالي →', 'Next →')}</button>
                 </div>
-              )}
-
-            </div>
-
-            <div className="modal-footer" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <Button variant="secondary" onClick={() => setActiveNode(null)}>Close</Button>
-              <div style={{ display: 'flex', gap: '8px' }}>
-                {activeNode.type === 'Supplier Purchase Order' && navigate && (
-                  <Button 
-                    variant="secondary" 
-                    icon="file" 
-                    onClick={() => { setActiveNode(null); navigate('procurement'); }}
-                  >
-                    Open in Procurement ↗
-                  </Button>
-                )}
-                <Button variant="primary" icon="search" onClick={() => { setSearchQuery(activeNode.code); fetchTrace(activeNode.code); setActiveNode(null); }}>
-                  Focus Trace on this Node
-                </Button>
               </div>
-            </div>
+            )}
           </div>
-        </div>
-      )}
-
-      {/* MODAL 2: Industrial Barcode & QR Scanner with Optical Image & PDF Engine */}
-      {barcodeModal && (
-        <div className="modal-overlay" onClick={() => { stopTraceCamera(); setBarcodeModal(false); }}>
-          <div className="modal" style={{ maxWidth: '540px' }} onClick={e => e.stopPropagation()}>
-            <div className="modal-header">
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <Icon name="search" size={20}/>
-                <div>
-                  <h2>Industrial Barcode & QR Scanner (مسح الباركود)</h2>
-                  <p style={{ fontSize: '10px', color: '#64748b' }}>Optical Image (PNG/JPG), PDF Document & Camera Integration</p>
-                </div>
-              </div>
-              <button className="icon-button" onClick={() => { stopTraceCamera(); setBarcodeModal(false); }}><Icon name="close"/></button>
-            </div>
-
-            <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-              
-              {/* Viewfinder Graphic with Laser Beam or Live Video */}
-              <div style={{ height: '170px', background: '#0f172a', borderRadius: '8px', position: 'relative', overflow: 'hidden', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                {cameraActive ? (
-                  <video ref={traceVideoRef} autoPlay playsInline muted style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
-                ) : (
-                  <div style={{ border: '2px dashed #38bdf8', width: '70%', height: '70%', borderRadius: '6px', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center' }}>
-                    <div style={{ color: '#94a3b8', fontSize: '10px', textTransform: 'uppercase', letterSpacing: '1px' }}>
-                      {scanStatus || 'Align Barcode / QR In Target'}
-                    </div>
-                    <div style={{ color: '#38bdf8', fontSize: '14px', fontWeight: 'bold', fontFamily: 'monospace', marginTop: '4px' }}>
-                      ||| | |||| | ||| |||||
-                    </div>
-                  </div>
-                )}
-                {/* Animated Red Laser Line */}
-                <div style={{ position: 'absolute', top: '50%', left: '10%', right: '10%', height: '2px', background: '#ef4444', boxShadow: '0 0 10px #ef4444' }}/>
-              </div>
-
-              {/* Hardware Scanner & Optical Image / PDF Controls */}
-              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', justifyContent: 'center', background: '#f8fafc', padding: '10px', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
-                {!cameraActive ? (
-                  <button 
-                    type="button" 
-                    onClick={startTraceCamera}
-                    style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '7px 14px', fontSize: '11px', fontWeight: 600, background: '#4f46e5', color: 'white', border: 'none', borderRadius: '6px', cursor: 'pointer' }}
-                  >
-                    📷 Start Camera (تشغيل الكاميرا)
-                  </button>
-                ) : (
-                  <button 
-                    type="button" 
-                    onClick={stopTraceCamera}
-                    style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '7px 14px', fontSize: '11px', fontWeight: 600, background: '#dc2626', color: 'white', border: 'none', borderRadius: '6px', cursor: 'pointer' }}
-                  >
-                    ⏹️ Stop Camera
-                  </button>
-                )}
-
-                <input 
-                  type="file" 
-                  id="trace-image-input" 
-                  style={{ display: 'none' }} 
-                  accept="image/*" 
-                  onChange={handleTraceFileUpload} 
-                />
-                <button 
-                  type="button" 
-                  onClick={() => document.getElementById('trace-image-input').click()}
-                  style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '7px 14px', fontSize: '11px', fontWeight: 600, background: 'white', color: '#1e293b', border: '1px solid #cbd5e1', borderRadius: '6px', cursor: 'pointer' }}
-                >
-                  🖼️ Scan Image (مسح صورة كود)
-                </button>
-
-                <input 
-                  type="file" 
-                  id="trace-pdf-input" 
-                  style={{ display: 'none' }} 
-                  accept="application/pdf" 
-                  onChange={handleTraceFileUpload} 
-                />
-                <button 
-                  type="button" 
-                  onClick={() => document.getElementById('trace-pdf-input').click()}
-                  style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '7px 14px', fontSize: '11px', fontWeight: 600, background: 'white', color: '#1e293b', border: '1px solid #cbd5e1', borderRadius: '6px', cursor: 'pointer' }}
-                >
-                  📄 Scan PDF (مسح من ملف PDF)
-                </button>
-              </div>
-
-              {scanStatus && (
-                <div style={{ fontSize: '11px', color: '#4f46e5', fontWeight: 600, textAlign: 'center' }}>
-                  <span className="status-dot"/> {scanStatus}
-                </div>
-              )}
-
-              {/* Manual Barcode Input */}
-              <div className="form-field">
-                <label>Manual Barcode Input / أدخل كود الباركود يدوياً</label>
-                <div style={{ display: 'flex', gap: '8px' }}>
-                  <input 
-                    value={barcodeInput} 
-                    onChange={e => setBarcodeInput(e.target.value)} 
-                    placeholder="Scan or type barcode (e.g. FG-250415-A)"
-                    autoFocus
-                    onKeyDown={e => { if (e.key === 'Enter') handleScanBarcode(barcodeInput); }}
-                  />
-                  <Button variant="primary" onClick={() => handleScanBarcode(barcodeInput)}>Scan</Button>
-                </div>
-              </div>
-
-              {/* One-Click Presets */}
-              <div>
-                <div style={{ fontSize: '10px', fontWeight: 700, color: '#64748b', textTransform: 'uppercase', marginBottom: '6px' }}>Or click a test barcode to simulate scanning:</div>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' }}>
-                  <button type="button" className="barcode-pill" onClick={() => handleScanBarcode('FG-250415-A')}>Cream (FG-250415-A)</button>
-                  <button type="button" className="barcode-pill" onClick={() => handleScanBarcode('GLY-8821-IT')}>Glycerin (GLY-8821-IT)</button>
-                  <button type="button" className="barcode-pill" onClick={() => handleScanBarcode('NIA-24091')}>Niacinamide (NIA-24091)</button>
-                  <button type="button" className="barcode-pill" onClick={() => handleScanBarcode('PO-2025-0189')}>Supplier PO-2025-0189</button>
-                  <button type="button" className="barcode-pill" onClick={() => handleScanBarcode('FG-250398-B')}>Serum (FG-250398-B)</button>
-                  <button type="button" className="barcode-pill" onClick={() => handleScanBarcode('FG-250416-C')}>Micellar (FG-250416-C)</button>
-                </div>
-              </div>
-
-            </div>
-
-            <div className="modal-footer">
-              <Button variant="secondary" onClick={() => { stopTraceCamera(); setBarcodeModal(false); }}>Close</Button>
-            </div>
+        </>
+      ) : (
+        <div className="card card-pad">
+          <div style={{ display: 'flex', gap: 10, marginBottom: 12, flexWrap: 'wrap' }}>
+            <input className="erp-input" value={lotQuery} onChange={e => setLotQuery(e.target.value)} placeholder="FG-250415-A" style={{ flex: 1, minWidth: 200 }}/>
+            <button className="btn-primary" onClick={() => loadTrace(lotQuery)}>{L('تتبع اللوط', 'Trace Lot')}</button>
+            <button className="btn-ghost" onClick={onOpenScanner}><Icon name="qr" size={14}/>{L('مسح QR', 'Scan')}</button>
+            <button className="btn-danger-outline" onClick={handleRecallHold}>{L('حجز استدعاء طارئ', 'Recall Hold')}</button>
           </div>
-        </div>
-      )}
-
-      {/* MODAL 3: Emergency Mock Recall Simulator Center (محاكاة سحب المنتج في الطوارئ) */}
-      {recallModal && (
-        <div className="modal-overlay" onClick={() => setRecallModal(false)}>
-          <div className="modal" style={{ maxWidth: '640px' }} onClick={e => e.stopPropagation()}>
-            <div className="modal-header" style={{ background: '#fef2f2' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <Icon name="alert" size={20}/>
-                <div>
-                  <h2 style={{ color: '#991b1b' }}>🚨 Emergency Product Recall & Risk Assessment Center</h2>
-                  <p style={{ fontSize: '10px', color: '#b91c1c' }}>ISO 22716 & EU Cosmetics Regulation (EC) No 1223/2009 Article 25 Protocol</p>
-                </div>
-              </div>
-              <button className="icon-button" onClick={() => setRecallModal(false)}><Icon name="close"/></button>
+          {finishedLots.length > 0 && (
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 14, alignItems: 'center', fontSize: 12 }}>
+              <span style={{ color: 'var(--stone-500)' }}>{L('لوتات جاهزة للتتبع:', 'Quick trace lots:')}</span>
+              {finishedLots.slice(0, 8).map(fg => (
+                <button key={fg.lot_number} className={`btn-ghost ${lotQuery === fg.lot_number ? 'active' : ''}`} style={{ padding: '3px 10px', fontSize: 11, height: 'auto' }} onClick={() => { setLotQuery(fg.lot_number); loadTrace(fg.lot_number); }}>
+                  {fg.lot_number} ({fg.product_name})
+                </button>
+              ))}
             </div>
-
-            <div className="modal-body" id="recall-notice-report-sheet" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-              
-              {/* Risk Alert Banner */}
-              <div style={{ background: '#fff1f2', border: '1px solid #fecdd3', borderRadius: '8px', padding: '12px', fontSize: '11px', color: '#9f1239' }}>
-                <strong>EMERGENCY RECALL PROTOCOL SIMULATION:</strong>
-                <div style={{ marginTop: '4px', lineHeight: 1.4 }}>
-                  Target Lot: <strong>{record.finished_lot}</strong> ({record.product_name}). 
-                  Risk Classification: <strong>{recallAnalysis.riskScore || 'Critical Class I'}</strong>.
+          )}
+          {traceData && (
+            <>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 12, marginBottom: 14 }}>
+                <div style={{ padding: 12, borderRadius: 8, background: 'var(--stone-50)', border: '1px solid var(--border)' }}>
+                  <div style={{ fontSize: 11, color: 'var(--stone-500)' }}>{L('١. المورد والفاتورة', '1. Supplier & PO')}</div>
+                  <strong style={{ fontSize: 13 }}>{traceData.supplier?.name || traceData.supplier_name || 'N/A'}</strong>
+                  <div style={{ fontSize: 12 }}>{traceData.supplier?.po || traceData.supplier_po || '-'}</div>
+                </div>
+                <div style={{ padding: 12, borderRadius: 8, background: 'var(--stone-50)', border: '1px solid var(--border)' }}>
+                  <div style={{ fontSize: 11, color: 'var(--stone-500)' }}>{L('٢. الخامات المستخدمة', '2. Raw Materials')}</div>
+                  <div style={{ fontSize: 13, fontWeight: 700 }}>{(traceData.rawMaterials || traceData.raw_materials || []).length} {L('مكونات متتبعة', 'traced lots')}</div>
+                </div>
+                <div style={{ padding: 12, borderRadius: 8, background: 'var(--stone-50)', border: '1px solid var(--border)' }}>
+                  <div style={{ fontSize: 11, color: 'var(--stone-500)' }}>{L('٣. تشغيلة التصنيع', '3. Production Batch')}</div>
+                  <strong style={{ fontSize: 13 }}>{traceData.production?.batch || traceData.bulk_batch || lotQuery}</strong>
+                  {traceData.productName && <div style={{ fontSize: 12, color: 'var(--stone-500)' }}>{traceData.productName}</div>}
+                </div>
+                <div style={{ padding: 12, borderRadius: 8, background: 'var(--stone-50)', border: '1px solid var(--border)' }}>
+                  <div style={{ fontSize: 11, color: 'var(--stone-500)' }}>{L('٤. تسليمات العملاء', '4. Customer Deliveries')}</div>
+                  <div style={{ fontSize: 13, fontWeight: 700 }}>{(traceData.deliveries || traceData.customer_deliveries || []).length} {L('شحنات', 'shipments')}</div>
                 </div>
               </div>
 
-              {/* Impact Summary Grid */}
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '10px' }}>
-                <div style={{ background: '#f8fafc', padding: '10px', borderRadius: '6px', border: '1px solid #e2e8f0', textAlign: 'center' }}>
-                  <span style={{ fontSize: '9px', fontWeight: 700, color: '#64748b', display: 'block' }}>UNITS IN MARKET</span>
-                  <strong style={{ fontSize: '16px', color: '#dc2626' }}>{recallAnalysis.totalUnitsAtRisk || '18,400'}</strong>
-                </div>
-                <div style={{ background: '#f8fafc', padding: '10px', borderRadius: '6px', border: '1px solid #e2e8f0', textAlign: 'center' }}>
-                  <span style={{ fontSize: '9px', fontWeight: 700, color: '#64748b', display: 'block' }}>RETAIL EXPOSURE</span>
-                  <strong style={{ fontSize: '16px', color: '#dc2626' }}>{recallAnalysis.retailExposureEur || '€ 460,000'}</strong>
-                </div>
-                <div style={{ background: '#f8fafc', padding: '10px', borderRadius: '6px', border: '1px solid #e2e8f0', textAlign: 'center' }}>
-                  <span style={{ fontSize: '9px', fontWeight: 700, color: '#64748b', display: 'block' }}>AFFECTED CLIENTS</span>
-                  <strong style={{ fontSize: '16px', color: '#dc2626' }}>{deliveries.length} Wholesalers</strong>
-                </div>
-              </div>
-
-              {/* Affected Distributors & Contacts */}
-              <div>
-                <h3 style={{ fontSize: '11px', fontWeight: 700, color: '#1e293b', marginBottom: '6px' }}>
-                  Emergency Customer Recall Roster (Wholesalers to notify):
-                </h3>
-                <div style={{ border: '1px solid #e2e8f0', borderRadius: '6px', overflow: 'hidden' }}>
-                  <table className="data-table">
+              {(traceData.rawMaterials || []).length > 0 && (
+                <div className="table-wrap" style={{ marginBottom: 14 }}>
+                  <table>
                     <thead>
                       <tr>
-                        <th>Customer Hub</th>
-                        <th>Units</th>
-                        <th>Emergency Contact Phone</th>
-                        <th>Official Regulatory Email</th>
+                        <th>{L('لوت الخامة', 'Raw Lot')}</th>
+                        <th>{L('المادة الخام', 'Material')}</th>
+                        <th>{L('الكمية المسحوبة', 'Qty Used')}</th>
+                        <th>{L('المورد', 'Supplier')}</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {recallAnalysis.customerContacts && recallAnalysis.customerContacts.map((c, idx) => (
-                        <tr key={idx}>
-                          <td><strong>{c.customer}</strong></td>
-                          <td>{c.qty}</td>
-                          <td style={{ fontFamily: 'monospace', color: '#0369a1' }}>{c.phone}</td>
-                          <td style={{ fontFamily: 'monospace', color: '#4f46e5' }}>{c.email}</td>
+                      {(traceData.rawMaterials || []).map((r, i) => (
+                        <tr key={i}>
+                          <td><code>{r.lot}</code></td>
+                          <td><strong>{r.name}</strong></td>
+                          <td>{r.qty}</td>
+                          <td>{r.supplier || '-'}</td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
                 </div>
-              </div>
+              )}
 
-              {/* Mandatory Regulatory Actions */}
-              <div>
-                <h3 style={{ fontSize: '11px', fontWeight: 700, color: '#1e293b', marginBottom: '6px' }}>
-                  Regulatory Compliance Checklist (AIFA & EU Portal):
-                </h3>
-                <div style={{ background: '#f8fafc', padding: '10px', borderRadius: '6px', fontSize: '10px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                  {recallAnalysis.actionPlan && recallAnalysis.actionPlan.map((step, idx) => (
-                    <div key={idx} style={{ display: 'flex', alignItems: 'flex-start', gap: '6px' }}>
-                      <span style={{ color: '#059669', fontWeight: 'bold' }}>✓</span>
-                      <span>{step}</span>
-                    </div>
+              {(traceData.deliveries || []).length > 0 && (
+                <div className="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>{L('إذن التسليم / الطلب', 'Order / Doc')}</th>
+                        <th>{L('العميل', 'Customer')}</th>
+                        <th>{L('الكمية', 'Qty')}</th>
+                        <th>{L('الحالة', 'Status')}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(traceData.deliveries || []).map((d, i) => (
+                        <tr key={i}>
+                          <td><strong>{d.doc}</strong></td>
+                          <td>{d.customer}</td>
+                          <td>{d.qty}</td>
+                          <td><Status type="approved">{d.status}</Status></td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Official Printable Sales Invoice Modal (with Logo, QR, Brand & Partial/Full Delivery Details) */}
+      {invoiceOrder && (
+        <div className="modal-backdrop" onClick={() => setInvoiceOrder(null)}>
+          <div className="modal" onClick={e => e.stopPropagation()} style={{ maxWidth: 880, width: '96vw' }}>
+            <div className="modal-head">
+              <h3>{invoiceOrder.order_number} — {invoiceOrder.customer_name}</h3>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  style={{ width: 'auto', padding: '0 12px', height: 32, fontSize: 12 }}
+                  onClick={() => window.downloadInvoiceFile('sales-invoice-sheet', `${invoiceOrder.order_number}.html`)}
+                >
+                  ⬇ {L('حفظ ملف', 'Save File')}
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  style={{ width: 'auto', padding: '0 14px', height: 32, fontSize: 12 }}
+                  onClick={() => window.downloadReportPdf('sales-invoice-sheet', `${invoiceOrder.order_number}.pdf`, true)}
+                >
+                  🖨️ {L('طباعة / حفظ PDF', 'Print / Save PDF')}
+                </button>
+                <button type="button" onClick={() => setInvoiceOrder(null)}>✕</button>
+              </div>
+            </div>
+            <div className="modal-body" style={{ maxHeight: '80vh', overflowY: 'auto', background: 'var(--stone-100)' }}>
+              {(() => {
+                const sub = Math.round(Number(invoiceOrder.quantity || 0) * Number(invoiceOrder.unit_price || 0) * 100) / 100;
+                const taxPct = Number(invoiceOrder.tax_percent || 0);
+                const taxAmt = Number(invoiceOrder.tax_amount || (sub * taxPct / 100));
+                const tot = Number(invoiceOrder.total_amount || (sub + taxAmt));
+                const deliv = Number(invoiceOrder.dispatched_qty ?? (invoiceOrder.status === 'Dispatched' ? invoiceOrder.quantity : 0));
+                return (
+                  <OfficialInvoiceSheet
+                    sheetId="sales-invoice-sheet"
+                    mode="sales"
+                    docNumber={invoiceOrder.order_number}
+                    docDate={String(invoiceOrder.created_at || '').slice(0, 10) || new Date().toISOString().slice(0, 10)}
+                    dueDate={invoiceOrder.due_date}
+                    status={invoiceOrder.status}
+                    party={{
+                      name: invoiceOrder.customer_name,
+                      brandName: invoiceOrder.brand_name,
+                      code: invoiceOrder.customer_code,
+                      contact: invoiceOrder.customer_contact,
+                      phone: invoiceOrder.customer_phone,
+                      email: invoiceOrder.customer_email,
+                      address: invoiceOrder.customer_address,
+                      taxNumber: invoiceOrder.customer_tax_number,
+                      paymentTerms: invoiceOrder.customer_payment_terms || 'Net 30 Days',
+                    }}
+                    items={[{
+                      name: invoiceOrder.product_name,
+                      code: invoiceOrder.lot_number ? `Lots: ${invoiceOrder.lot_number}` : '',
+                      orderedQty: invoiceOrder.quantity,
+                      fulfilledQty: deliv,
+                      unit: invoiceOrder.unit || 'pcs',
+                      unitPrice: invoiceOrder.unit_price || 0,
+                      totalPrice: sub > 0 ? sub : tot,
+                    }]}
+                    dispatches={invoiceOrder.dispatches || []}
+                    subtotal={sub > 0 ? sub : tot}
+                    taxPercent={taxPct}
+                    taxAmount={taxAmt}
+                    totalAmount={tot}
+                    paidAmount={invoiceOrder.paid_amount || 0}
+                    currency="€"
+                    notes={invoiceOrder.notes}
+                  />
+                );
+              })()}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Smart Partial / Full Dispatch Modal */}
+      {dispatchOrder && (
+        <div className="modal-backdrop" onClick={() => setDispatchOrder(null)}>
+          <div className="modal" onClick={e => e.stopPropagation()} style={{ maxWidth: 460 }}>
+            <div className="modal-head">
+              <h3>{L('صرف وتسليم للعميل (جزئي أو كلي)', 'Dispatch to Client (Partial / Full)')}</h3>
+              <button type="button" onClick={() => setDispatchOrder(null)}>✕</button>
+            </div>
+            <form onSubmit={handleDispatchSubmit} className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div style={{ padding: '10px 12px', background: 'var(--stone-50)', borderRadius: 8, border: '1px solid var(--border)', fontSize: 12 }}>
+                <div><strong>{dispatchOrder.order_number}</strong> · {dispatchOrder.customer_name}</div>
+                <div style={{ marginTop: 4 }}>{L('المنتج:', 'Product:')} <strong>{dispatchOrder.product_name}</strong></div>
+                <div style={{ marginTop: 4 }}>
+                  {L('المطلوب:', 'Ordered:')} <strong>{dispatchOrder.quantity}</strong> · {L('تم تسليمه:', 'Delivered:')} <strong>{dispatchOrder.dispatched_qty || 0}</strong> · {L('المتبقي:', 'Remaining:')} <strong style={{ color: 'var(--amber-dark)' }}>{dispatchOrder.remaining_qty} {dispatchOrder.unit}</strong>
+                </div>
+              </div>
+              <label>{L(`الكمية المراد تسليمها الآن (${dispatchOrder.unit})`, `Quantity to Dispatch Now (${dispatchOrder.unit})`)}
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  max={dispatchOrder.remaining_qty}
+                  required
+                  value={dispatchQty}
+                  onChange={e => setDispatchQty(e.target.value)}
+                />
+              </label>
+              <button type="submit" className="btn-primary">{L('تأكيد الصرف وإصدار إذن التسليم ✓', 'Confirm FEFO Dispatch ✓')}</button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* New Client / Brand Modal */}
+      {showNewClient && (
+        <div className="modal-backdrop" onClick={() => setShowNewClient(false)}>
+          <div className="modal" onClick={e => e.stopPropagation()} style={{ maxWidth: 520 }}>
+            <div className="modal-head">
+              <h3>{L('تسجيل عميل / براند جديد', 'Register New Brand / Client')}</h3>
+              <button type="button" onClick={() => setShowNewClient(false)}>✕</button>
+            </div>
+            <form onSubmit={handleCreateClient} className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div className="form-row-2">
+                <label>{L('اسم العميل / الشركة', 'Company / Client Name')}
+                  <input required value={clientForm.name} onChange={e => setClientForm({ ...clientForm, name: e.target.value })}/>
+                </label>
+                <label>{L('اسم البراند التجاري', 'Commercial Brand Name')}
+                  <input value={clientForm.brand_name} onChange={e => setClientForm({ ...clientForm, brand_name: e.target.value })}/>
+                </label>
+              </div>
+              <div className="form-row-2">
+                <label>{L('التصنيف', 'Client Type')}
+                  <select value={clientForm.customer_type} onChange={e => setClientForm({ ...clientForm, customer_type: e.target.value })}>
+                    <option value="Private Label Brand">{L('تصنيع للغير (Private Label)', 'Private Label Brand')}</option>
+                    <option value="Retail Chain">{L('سلسلة محلات (Retail)', 'Retail Chain')}</option>
+                    <option value="Distributor">{L('موزع / وكيل', 'Distributor')}</option>
+                    <option value="Export">{L('تصدير خارجي', 'Export')}</option>
+                  </select>
+                </label>
+                <label>{L('شروط الدفع', 'Payment Terms')}
+                  <input value={clientForm.payment_terms} onChange={e => setClientForm({ ...clientForm, payment_terms: e.target.value })}/>
+                </label>
+              </div>
+              <div className="form-row-2">
+                <label>{L('مسؤول التواصل', 'Contact Person')}<input value={clientForm.contact_person} onChange={e => setClientForm({ ...clientForm, contact_person: e.target.value })}/></label>
+                <label>{L('الهاتف', 'Phone')}<input value={clientForm.phone} onChange={e => setClientForm({ ...clientForm, phone: e.target.value })}/></label>
+              </div>
+              <div className="form-row-2">
+                <label>{L('الرقم الضريبي', 'Tax / VAT Number')}<input value={clientForm.tax_number} onChange={e => setClientForm({ ...clientForm, tax_number: e.target.value })}/></label>
+                <label>{L('العنوان', 'Address')}<input value={clientForm.address} onChange={e => setClientForm({ ...clientForm, address: e.target.value })}/></label>
+              </div>
+              <button type="submit" className="btn-primary">{L('حفظ العميل والبراند ✓', 'Save Client & Brand ✓')}</button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* New Sales Order Modal */}
+      {showNewOrder && (
+        <div className="modal-backdrop" onClick={() => setShowNewOrder(false)}>
+          <div className="modal" onClick={e => e.stopPropagation()} style={{ maxWidth: 560, width: '94vw', overflow: 'hidden' }}>
+            <div className="modal-head">
+              <h3>{L('تسجيل طلبية تصنيع / بيع جديدة', 'New Client Order & Invoice')}</h3>
+              <button type="button" onClick={() => setShowNewOrder(false)}>✕</button>
+            </div>
+            <form onSubmit={handleCreateOrder} className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 12, maxHeight: '78vh', overflowY: 'auto' }}>
+              <label>{L('اختر العميل / البراند', 'Select Client / Brand')}
+                <select value={orderForm.customer_id} onChange={e => setOrderForm({ ...orderForm, customer_id: e.target.value })}>
+                  <option value="">{L('-- عميل جديد غير مسجل --', '-- One-time / Walk-in Client --')}</option>
+                  {customers.filter(c => c.status !== 'Suspended').map(c => (
+                    <option key={c.id} value={c.id}>{c.name} {c.brand_name ? `(${c.brand_name})` : ''}</option>
                   ))}
+                </select>
+              </label>
+
+              {!orderForm.customer_id && (
+                <div className="form-row-2">
+                  <label>{L('اسم العميل', 'Customer Name')}
+                    <input required value={orderForm.customer_name} onChange={e => setOrderForm({ ...orderForm, customer_name: e.target.value })}/>
+                  </label>
+                  <label>{L('اسم البراند', 'Brand Name')}
+                    <input value={orderForm.brand_name} onChange={e => setOrderForm({ ...orderForm, brand_name: e.target.value })}/>
+                  </label>
                 </div>
+              )}
+
+              <label>{L('المنتج', 'Product')}
+                <select required value={orderForm.product_name} onChange={e => setOrderForm({ ...orderForm, product_name: e.target.value })}>
+                  {(salesData.products || []).map(p => {
+                    const st = finishedStock.find(x => x.product_name === p.product_name);
+                    const avail = st ? `${Number(st.available_qty).toLocaleString()} ${st.unit || 'pcs'}` : L('0 (تحت التصنيع)', '0');
+                    return <option key={p.code} value={p.product_name}>{p.product_name} — ({L('المتاح:', 'Avail:')} {avail})</option>;
+                  })}
+                </select>
+              </label>
+
+              <div className="form-row-3">
+                <label>{L('الكمية المطلوبة', 'Quantity')}
+                  <input type="number" step="0.1" min="0.1" required value={orderForm.quantity} onChange={e => {
+                    const q = e.target.value;
+                    setOrderForm(f => ({ ...f, quantity: q, paid_amount: recalcPayment(q, f.unit_price, f.tax_percent, f.payment_mode, f.deposit_percent) }));
+                  }}/>
+                </label>
+                <label>{L('سعر الوحدة (€)', 'Unit Price (€)')}
+                  <input type="number" step="0.01" min="0" required value={orderForm.unit_price} onChange={e => {
+                    const p = e.target.value;
+                    setOrderForm(f => ({ ...f, unit_price: p, paid_amount: recalcPayment(f.quantity, p, f.tax_percent, f.payment_mode, f.deposit_percent) }));
+                  }}/>
+                </label>
+                <label>{L('الضريبة %', 'Tax %')}
+                  <input type="number" step="0.5" min="0" max="100" value={orderForm.tax_percent} onChange={e => {
+                    const tx = e.target.value;
+                    setOrderForm(f => ({ ...f, tax_percent: tx, paid_amount: recalcPayment(f.quantity, f.unit_price, tx, f.payment_mode, f.deposit_percent) }));
+                  }}/>
+                </label>
               </div>
 
-            </div>
+              <div className="form-row-2">
+                <label>{L('طريقة الدفع', 'Payment Terms')}
+                  <select value={orderForm.payment_mode} onChange={e => {
+                    const m = e.target.value;
+                    setOrderForm(f => ({ ...f, payment_mode: m, paid_amount: recalcPayment(f.quantity, f.unit_price, f.tax_percent, m, f.deposit_percent) }));
+                  }}>
+                    <option value="deposit">{L('عربون + الباقي عند التسليم', 'Deposit + Balance')}</option>
+                    <option value="full">{L('دفع كامل (100%)', 'Full Upfront (100%)')}</option>
+                    <option value="deferred">{L('آجل بالكامل (0%)', 'Deferred (0%)')}</option>
+                  </select>
+                </label>
+                <label>{L('تاريخ الاستحقاق', 'Due Date')}
+                  <input type="date" value={orderForm.due_date} onChange={e => setOrderForm({ ...orderForm, due_date: e.target.value })}/>
+                </label>
+              </div>
 
-            <div className="modal-footer" style={{ background: '#fef2f2' }}>
-              <Button variant="secondary" onClick={() => setRecallModal(false)}>Cancel</Button>
-              <Button variant="secondary" icon="printer" onClick={() => window.cleanPrint('recall-notice-report-sheet', `Emergency-Recall-Notice-${record.finished_lot}.pdf`)}>
-                🖨️ Clean Print
-              </Button>
-              <Button variant="secondary" icon="file" onClick={() => window.downloadReportPdf('recall-notice-report-sheet', `Emergency-Recall-Notice-${record.finished_lot}.pdf`)}>
-                📥 Download Notice PDF
-              </Button>
-              <Button variant="danger" icon="alert" onClick={handleTriggerRecall}>
-                🔒 Execute Immediate Quarantine Hold
-              </Button>
-            </div>
+              {orderForm.payment_mode === 'deposit' && (
+                <div className="form-row-2">
+                  <label>{L('نسبة العربون (%)', 'Deposit %')}
+                    <input type="number" min="0" max="100" value={orderForm.deposit_percent} onChange={e => {
+                      const pct = e.target.value;
+                      setOrderForm(f => ({ ...f, deposit_percent: pct, paid_amount: recalcPayment(f.quantity, f.unit_price, f.tax_percent, 'deposit', pct) }));
+                    }}/>
+                  </label>
+                  <label>{L('المبلغ المدفوع (€)', 'Paid Deposit (€)')}
+                    <input type="number" step="0.01" min="0" value={orderForm.paid_amount} onChange={e => setOrderForm({ ...orderForm, paid_amount: e.target.value })}/>
+                  </label>
+                </div>
+              )}
+
+              <div style={{ padding: '10px 12px', background: 'var(--stone-50)', borderRadius: 8, border: '1px solid var(--border)', fontSize: 12, display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                <span>{L('الإجمالي بالضريبة:', 'Total (incl. tax):')} <strong>€{modalTotal.toLocaleString()}</strong></span>
+                <span style={{ color: 'var(--emerald-dark)' }}>{L('المدفوع:', 'Paid:')} <strong>€{modalPaid.toLocaleString()}</strong></span>
+                <span style={{ color: modalRemaining > 0 ? 'var(--rose-dark)' : 'var(--stone-500)' }}>{L('المتبقي:', 'Remaining:')} <strong>€{modalRemaining.toLocaleString()}</strong></span>
+              </div>
+
+              <button type="submit" className="btn-primary">{L('حفظ الطلبية وإصدار الفاتورة ✓', 'Create Order & Invoice ✓')}</button>
+            </form>
           </div>
         </div>
       )}
 
-      {/* MODAL 4: Official GMP Traceability Dossier (ملف التتبع والتدقيق الرسمي) */}
-      {dossierModal && (
-        <div className="modal-overlay" onClick={() => setDossierModal(false)}>
-          <div className="modal" style={{ maxWidth: '880px', maxHeight: '92vh' }} onClick={e => e.stopPropagation()}>
-            <div className="modal-header">
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <Icon name="file" size={20}/>
-                <div>
-                  <h2>Official GMP Certificate of Genealogy & Traceability Audit Dossier</h2>
-                  <p style={{ fontSize: '10px', color: '#64748b' }}>Beauty Italy Manufacturing Plant · Compliant with 21 CFR Part 11 & ISO 22716</p>
-                </div>
+      {/* Collect Payment Modal */}
+      {collectOrder && (
+        <div className="modal-backdrop" onClick={() => setCollectOrder(null)}>
+          <div className="modal" onClick={e => e.stopPropagation()} style={{ maxWidth: 420 }}>
+            <div className="modal-head">
+              <h3>{L('تحصيل دفعة', 'Collect Payment')} — {collectOrder.order_number}</h3>
+              <button type="button" onClick={() => setCollectOrder(null)}>✕</button>
+            </div>
+            <form onSubmit={handleCollectPayment} className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div style={{ fontSize: 12, color: 'var(--stone-500)' }}>
+                {L('العميل:', 'Client:')} <strong>{collectOrder.customer_name}</strong>
               </div>
-              <button className="icon-button" onClick={() => setDossierModal(false)}><Icon name="close"/></button>
-            </div>
-
-            <div className="modal-body" style={{ background: '#f8fafc', padding: '20px' }}>
-              <div id="traceability-dossier-report-sheet" className="report-paper">
-                
-                {/* Header */}
-                <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: '2px solid #0f172a', paddingBottom: '12px', marginBottom: '14px' }}>
-                  <div>
-                    <div style={{ fontSize: '18px', fontWeight: 800, color: '#0f172a' }}>Beauty Italy Factory S.p.A.</div>
-                    <div style={{ fontSize: '11px', color: '#475569' }}>Industrial Quality Oversight Division · Milan, Italy</div>
-                    <div style={{ fontSize: '11px', fontWeight: 700, color: '#4f46e5', marginTop: '4px' }}>
-                      TRACEABILITY DOSSIER # TRC-2026-{record.finished_lot}
-                    </div>
-                    <div style={{ fontSize: '10px', color: '#059669', fontWeight: 600, marginTop: '2px' }}>
-                      ISO 22716 & 21 CFR Part 11 Validated Genealogy
-                    </div>
-                  </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
-                    <QRCodeImage text={`TRC:${record.finished_lot}|MO:${record.production_order}`} size={68} showLabel={true} labelText={record.finished_lot}/>
-                    <div style={{ textAlign: 'right', fontSize: '11px', color: '#334155' }}>
-                      <div>Genealogy Date: <strong>{new Date().toLocaleDateString()}</strong></div>
-                      <div>Compliance: <strong>ISO 22716 Certified</strong></div>
-                      <div>Audit Status: <strong style={{ color: quarantined ? '#dc2626' : '#059669' }}>{quarantined ? 'QUARANTINED' : 'VERIFIED'}</strong></div>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Product & MO Summary */}
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '10px', background: '#f1f5f9', padding: '10px', borderRadius: '6px', fontSize: '11px', marginBottom: '16px' }}>
-                  <div><span>Finished Lot:</span><strong style={{ display: 'block' }}>{record.finished_lot}</strong></div>
-                  <div><span>Product Name:</span><strong style={{ display: 'block' }}>{record.product_name}</strong></div>
-                  <div><span>Production MO:</span><strong style={{ display: 'block' }}>{record.production_order}</strong></div>
-                  <div><span>Bulk Batch:</span><strong style={{ display: 'block' }}>{record.bulk_batch}</strong></div>
-                </div>
-
-                {/* Upstream Raw Materials Table */}
-                <h3 style={{ fontSize: '12px', fontWeight: 700, color: '#1e293b', marginBottom: '6px' }}>
-                  1. Upstream Raw Material Ingredients Genealogy (Supplier ➔ Bulk):
-                </h3>
-                <table className="report-table" style={{ marginBottom: '16px' }}>
-                  <thead>
-                    <tr>
-                      <th>Raw Material Lot</th>
-                      <th>Ingredient Name</th>
-                      <th>Supplier Vendor</th>
-                      <th>Weighed Qty</th>
-                      <th>Storage Location</th>
-                      <th>COA Status</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {rawMaterials.map((r, i) => (
-                      <tr key={i}>
-                        <td><strong>{r.lot}</strong></td>
-                        <td>{r.name}</td>
-                        <td>{r.supplier || record.supplier_name}</td>
-                        <td><strong>{r.qty}</strong></td>
-                        <td style={{ fontSize: '10px', color: '#64748b' }}>{r.bin || 'Warehouse Zone A'}</td>
-                        <td style={{ fontSize: '10px', fontWeight: 700, color: '#059669' }}>Verified ✓</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-
-                {/* Downstream Deliveries Table */}
-                <h3 style={{ fontSize: '12px', fontWeight: 700, color: '#1e293b', marginBottom: '6px' }}>
-                  2. Downstream Outbound Distribution Genealogy (Bulk ➔ Market):
-                </h3>
-                <table className="report-table">
-                  <thead>
-                    <tr>
-                      <th>Delivery Note (DN)</th>
-                      <th>Customer Recipient</th>
-                      <th>Packaged Quantity</th>
-                      <th>Carrier Tracking</th>
-                      <th>Delivery Status</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {deliveries.map((d, i) => (
-                      <tr key={i}>
-                        <td><strong>{d.doc}</strong></td>
-                        <td>{d.customer}</td>
-                        <td><strong>{d.qty}</strong></td>
-                        <td style={{ fontFamily: 'monospace', fontSize: '10px' }}>{d.tracking || 'TRK-9812401'}</td>
-                        <td style={{ fontSize: '10px', fontWeight: 700, color: '#059669' }}>{d.status} ✓</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-
-                {/* Sign-off */}
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '20px', marginTop: '20px', paddingTop: '14px', borderTop: '1px solid #e2e8f0', fontSize: '11px' }}>
-                  <div>
-                    <div style={{ color: '#64748b' }}>WAREHOUSE & DISPENSING SUPERVISOR</div>
-                    <div style={{ fontWeight: 700, marginTop: '4px' }}>Giulia Romano · WS-02 Signed</div>
-                  </div>
-                  <div>
-                    <div style={{ color: '#64748b' }}>HEAD OF QUALITY AUDIT</div>
-                    <div style={{ fontWeight: 700, marginTop: '4px' }}>Elena Rossi · 21 CFR Part 11 Certified</div>
-                  </div>
-                </div>
-
-              </div>
-            </div>
-
-            <div className="modal-footer">
-              <Button variant="secondary" onClick={() => setDossierModal(false)}>Close</Button>
-              <Button variant="secondary" icon="printer" onClick={() => window.cleanPrint('traceability-dossier-report-sheet', `Traceability-Dossier-${record.finished_lot}.pdf`)}>
-                🖨️ Clean Print (طباعة)
-              </Button>
-              <Button variant="primary" icon="file" onClick={() => window.downloadReportPdf('traceability-dossier-report-sheet', `Traceability-Dossier-${record.finished_lot}.pdf`)}>
-                📥 Download Official PDF (تحميل ملف التتبع PDF)
-              </Button>
-            </div>
+              <label>{L('المبلغ المحصّل (€)', 'Amount Collected (€)')}
+                <input type="number" step="0.01" min="0.01" required value={collectAmt} onChange={e => setCollectAmt(e.target.value)}/>
+              </label>
+              <button type="submit" className="btn-primary">{L('تأكيد التحصيل ✓', 'Confirm Collection ✓')}</button>
+            </form>
           </div>
         </div>
       )}
-
     </div>
   );
 }

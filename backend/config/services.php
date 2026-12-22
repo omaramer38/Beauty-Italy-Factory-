@@ -31,4 +31,36 @@ return [
         ],
     ],
 
+    /*
+    |--------------------------------------------------------------------------
+    | FactoMind Sales Intelligence AI Microservice
+    |--------------------------------------------------------------------------
+    | External FastAPI service (e.g. Hugging Face Spaces / Render / local dev)
+    | called strictly from the Laravel backend so secrets stay server-side.
+    */
+    'factomind' => [
+        'enabled' => filter_var(env('FACTOMIND_ENABLED', true), FILTER_VALIDATE_BOOLEAN),
+        'base_url' => rtrim((string) env('FACTOMIND_API_URL', ''), '/'),
+        'api_key' => env('FACTOMIND_API_KEY'),
+        'timeout' => (int) env('FACTOMIND_TIMEOUT', 30),
+        'connect_timeout' => (int) env('FACTOMIND_CONNECT_TIMEOUT', 8),
+        'default_store_id' => env('FACTOMIND_DEFAULT_STORE_ID', 'BEAUTY_ITALY_MAIN'),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Cosmetics AI Visual Quality Inspection (YOLO11 + AnomalyCLIP)
+    |--------------------------------------------------------------------------
+    | Separate external FastAPI Docker service (e.g. Hugging Face Spaces)
+    | due to PyTorch / OpenCV / ViT-L-14 RAM requirements.
+    */
+    'vision_qc' => [
+        'enabled' => filter_var(env('VISION_QC_ENABLED', true), FILTER_VALIDATE_BOOLEAN),
+        'base_url' => rtrim((string) env('VISION_QC_API_URL', ''), '/'),
+        'api_key' => env('VISION_QC_API_KEY'),
+        'timeout' => (int) env('VISION_QC_TIMEOUT', 45),
+        'connect_timeout' => (int) env('VISION_QC_CONNECT_TIMEOUT', 5),
+        'max_upload_kb' => (int) env('VISION_QC_MAX_UPLOAD_KB', 8192),
+    ],
+
 ];

@@ -1,721 +1,221 @@
 @verbatim
-// Module 1: Executive Manufacturing Command Center & MES Analytics
-function Dashboard({ navigate, notify, onOpenSearch, onOpenScanner }) {
+// Stage 0: Executive Cycle Command Center (Live DB KPIs, Real Alerts, Production Lines & Demand)
+function Dashboard({ user, navigate, notify, onOpenSearch, onOpenScanner }) {
+  const { L } = useLang();
   const [data, setData] = useState(null);
-  const [activeChartMetric, setActiveChartMetric] = useState('output'); // 'output' | 'yield'
-  const [hoveredPoint, setHoveredPoint] = useState(null);
-  const [donutHover, setDonutHover] = useState(null);
-  const [timeRange, setTimeRange] = useState('week'); // 'shift' | 'week' | 'month'
+  const [loading, setLoading] = useState(true);
 
-  const fetchDashboardData = () => {
+  const load = () => {
+    setLoading(true);
     fetch('/api/v1/dashboard')
-      .then(res => res.json())
-      .then(json => setData(json))
-      .catch(e => console.error(e));
+      .then(r => r.json())
+      .then(d => { setData(d); setLoading(false); })
+      .catch(() => setLoading(false));
   };
 
-  useEffect(() => {
-    fetchDashboardData();
-    // Live polling every 15s to keep dashboard stream real-time
-    const interval = setInterval(fetchDashboardData, 15000);
-    return () => clearInterval(interval);
-  }, []);
+  useEffect(() => { load(); }, []);
 
-  if (!data) {
-    return (
-      <div style={{ minHeight: '60vh', display: 'grid', placeItems: 'center', textAlign: 'center' }}>
-        <div>
-          <div style={{ width: '42px', height: '42px', border: '3px solid #e2e8f0', borderTopColor: '#4f46e5', borderRadius: '50%', animation: 'spin 1s linear infinite', margin: '0 auto 16px' }}/>
-          <strong style={{ fontSize: '15px', color: '#0f172a' }}>Connecting to Live Factory Engine...</strong>
-          <p style={{ fontSize: '11px', color: '#64748b', marginTop: '4px' }}>Loading ISO 22716 MES operations & inventory assets</p>
-        </div>
-      </div>
-    );
-  }
+  if (loading || !data) return <Loader text={L('جاري تحميل مركز القيادة...', 'Loading command center...')}/>;
 
-  // Sparkline Component for Hero Cards
-  const Sparkline = ({ points = [10, 25, 40, 30, 60, 75, 80], color = '#3b82f6', id = 'spark' }) => {
-    const min = Math.min(...points);
-    const max = Math.max(...points);
-    const range = (max - min) || 1;
-    const w = 120;
-    const h = 26;
-    const step = w / (points.length - 1);
-    const coords = points.map((p, i) => {
-      const x = i * step;
-      const y = h - ((p - min) / range) * (h - 6) - 3;
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
-    });
-    const pathD = 'M ' + coords.join(' L ');
-    const fillD = `${pathD} L ${w},${h} L 0,${h} Z`;
+  const cs = data.cycleStats || {};
+  const val = data.valuationBreakdown || {};
+  const lines = data.lines || [];
+  const attention = data.attention || [];
+  const demand = data.demandRanking || [];
+  const topProduct = demand[0] || null;
+  const leastProduct = demand.length > 1 ? demand[demand.length - 1] : null;
 
-    return (
-      <svg width="100%" height={h} viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none" style={{ overflow: 'visible' }}>
-        <defs>
-          <linearGradient id={`grad-${id}`} x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor={color} stopOpacity="0.3" />
-            <stop offset="100%" stopColor={color} stopOpacity="0.0" />
-          </linearGradient>
-        </defs>
-        <path d={fillD} fill={`url(#grad-${id})`} />
-        <path d={pathD} fill="none" stroke={color} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-      </svg>
-    );
-  };
+  const allowed = user?.capabilities?.modules || ['dashboard'];
+  const canOpen = (id) => allowed.includes(id);
 
-  // Multi-Timeframe active dataset resolver
-  const currentRangeData = (data.ranges && data.ranges[timeRange]) || {
-    title: timeRange === 'shift' ? 'Shift A (Live Compounding 06:00 - 18:00)' : timeRange === 'month' ? 'Month to Date (30-Day Aggregates)' : 'This Week (7-Day Schedule)',
-    chartSubtitle: timeRange === 'shift' ? 'Hourly compounding volume during Shift A (06:00 - 18:00) vs shift plan' : timeRange === 'month' ? 'Weekly cumulative output (Liters) against monthly plant manufacturing quota' : 'Daily compounding volume (Liters) vs target schedule across all lines',
-    metrics: data.metrics || [],
-    trend: data.weeklyTrend || [],
-    oee: data.oee || { availability: 94.2, performance: 89.6, quality: 99.4, overall: 84.0 },
-  };
-
-  const activeMetrics = currentRangeData.metrics || data.metrics || [];
-  const weekly = currentRangeData.trend || data.weeklyTrend || [];
-  const oee = currentRangeData.oee || data.oee || { availability: 94.2, performance: 89.6, quality: 99.4, overall: 84.0 };
-
-  const totalOutputLiters = weekly.reduce((acc, w) => acc + w.output, 0);
-  const totalTargetLiters = weekly.reduce((acc, w) => acc + w.target, 0);
-  const avgYieldRate = weekly.length ? (weekly.reduce((acc, w) => acc + w.yield, 0) / weekly.length).toFixed(1) : 99.2;
-
-  // SVG Chart Dimensions & Adaptive Scaling per timeframe
-  const chartW = 560;
-  const chartH = 170;
-  const padL = 40;
-  const padR = 20;
-  const padT = 20;
-  const padB = 30;
-  const usableW = chartW - padL - padR;
-  const usableH = chartH - padT - padB;
-
-  const maxVal = activeChartMetric === 'output' 
-    ? (timeRange === 'shift' ? 450 : timeRange === 'month' ? 13000 : 2200) 
-    : 100;
-  const minVal = activeChartMetric === 'output' 
-    ? (timeRange === 'shift' ? 80 : timeRange === 'month' ? 6000 : 600) 
-    : 97.5;
-
-  const getX = (idx) => padL + (idx / Math.max(1, weekly.length - 1)) * usableW;
-  const getY = (val) => chartH - padB - ((val - minVal) / (maxVal - minVal)) * usableH;
-
-  const actualPoints = weekly.map((w, idx) => ({
-    x: getX(idx),
-    y: getY(activeChartMetric === 'output' ? w.output : w.yield),
-    item: w
-  }));
-
-  const targetPoints = weekly.map((w, idx) => ({
-    x: getX(idx),
-    y: getY(activeChartMetric === 'output' ? w.target : 99.0),
-    item: w
-  }));
-
-  const actualPathD = actualPoints.reduce((acc, pt, i, arr) => {
-    if (i === 0) return `M ${pt.x},${pt.y}`;
-    const prev = arr[i - 1];
-    const cpX = (prev.x + pt.x) / 2;
-    return `${acc} C ${cpX},${prev.y} ${cpX},${pt.y} ${pt.x},${pt.y}`;
-  }, '');
-
-  const actualAreaD = actualPoints.length > 0 ? `${actualPathD} L ${actualPoints[actualPoints.length - 1].x},${chartH - padB} L ${actualPoints[0].x},${chartH - padB} Z` : '';
-
-  const targetPathD = targetPoints.reduce((acc, pt, i) => `${acc} ${i === 0 ? 'M' : 'L'} ${pt.x},${pt.y}`, '');
-
-  // Valuation Breakdown for Donut Chart
-  const breakdown = data.valuationBreakdown || {
-    total: 64991,
-    raw_materials: 38420,
-    packaging: 18170,
-    finished_goods: 8401,
-  };
-
-  const donutTotal = breakdown.total || 1;
-  const rawPct = ((breakdown.raw_materials / donutTotal) * 100);
-  const pkgPct = ((breakdown.packaging / donutTotal) * 100);
-  const fgPct = ((breakdown.finished_goods / donutTotal) * 100);
-
-  // SVG Donut calculation (r = 54, C = 339.29)
-  const donutR = 54;
-  const donutC = 2 * Math.PI * donutR;
-  const rawOffset = 0;
-  const rawLength = (rawPct / 100) * donutC;
-  const pkgOffset = -rawLength;
-  const pkgLength = (pkgPct / 100) * donutC;
-  const fgOffset = -(rawLength + pkgLength);
-  const fgLength = (fgPct / 100) * donutC;
-
-  const handleRangeChange = (rangeKey) => {
-    setTimeRange(rangeKey);
-    const names = {
-      shift: 'Shift A (Live Compounding)',
-      week: 'This Week (7-Day Schedule)',
-      month: 'Month to Date (30-Day Aggregates)'
-    };
-    if (notify) notify(`✓ Switched dashboard view to ${names[rangeKey] || rangeKey}`);
-  };
+  const stageCards = [
+    { id: 'procurement', num: 1, title: L('فواتير مفتوحة', 'Open POs'), val: cs.openInvoices ?? 0, sub: L(`${cs.activeSuppliers ?? 0} مورد معتمد`, `${cs.activeSuppliers ?? 0} active vendors`), tone: 'blue' },
+    { id: 'inventory', num: 2, title: L('حجر صحي (QC)', 'In Quarantine'), val: cs.quarantineLots ?? 0, sub: L(`${cs.expiring60 ?? 0} تنبيه صلاحية FEFO`, `${cs.expiring60 ?? 0} FEFO alerts <60d`), tone: 'amber' },
+    { id: 'formulation', num: 3, title: L('خامات معتمدة', 'Approved Lots'), val: cs.approvedLots ?? 0, sub: L(`${cs.itemsCount ?? 0} صنف في الدليل`, `${cs.itemsCount ?? 0} master items`), tone: 'green' },
+    { id: 'dispensing', num: 4, title: L('تشغيلات نشطة', 'Active Batches'), val: cs.activeBatches ?? 0, sub: L('على خطوط الوزن eBMR', 'On dispensing floor'), tone: 'indigo' },
+    { id: 'quality', num: 5, title: L('بانتظار الجودة QA', 'Pending QA'), val: cs.pendingQA ?? 0, sub: L('عينات تنتظر الإفراج', 'Samples awaiting sign'), tone: 'purple' },
+    { id: 'trace', num: 6, title: L('مخزون المنتج التام', 'Finished Stock'), val: `${Number(cs.finishedGoodsKg ?? 0).toLocaleString()}`, sub: L(`${cs.pendingOrders ?? 0} طلبات بيع معلقة`, `${cs.pendingOrders ?? 0} pending orders`), tone: 'green' },
+  ];
 
   return (
-    <div style={{ paddingBottom: '30px' }}>
-      
-      {/* 1. TOP HEADER & CONTROLS */}
-      <div className="page-header" style={{ marginBottom: '14px' }}>
+    <div className="page">
+      <div className="page-head">
         <div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
-            <span style={{ background: '#fef3c7', color: '#92400e', fontSize: '9px', fontWeight: 800, padding: '2px 8px', borderRadius: '4px', border: '1px solid #fde68a', letterSpacing: '0.8px' }}>
-              🇮🇹 BEAUTY ITALY S.R.L. · MILANO PLANT
-            </span>
-            <span style={{ fontSize: '11px', color: '#64748b' }}>ISO 22716 Cosmetics GMP Certified</span>
-          </div>
-          <h1 style={{ fontSize: '20px', fontWeight: 800, color: '#0f172a', margin: 0, letterSpacing: '-0.3px' }}>
-            Manufacturing Operations Command Center
-          </h1>
-          <p style={{ fontSize: '11px', color: '#64748b', margin: '4px 0 0 0' }}>
-            Real-time shop floor execution, continuous quality release & inventory asset telemetry
-          </p>
+          <span className="eyebrow">{L('مركز القيادة التنفيذي · ISO 22716 GMP', 'EXECUTIVE OPERATIONS COMMAND CENTER')}</span>
+          <h1>{L('نظرة عامة على دورة المصنع', 'Factory Cycle Overview')}</h1>
+          <p>{L('كل مرحلة تسلم المرحلة التالية بتدقيق كامل — اضغط على أي بطاقة للانتقال المباشر.', 'Each controlled stage hands off to the next with full GMP traceability.')}</p>
         </div>
-
-        <div className="header-actions">
-          <div style={{ display: 'inline-flex', background: '#f1f5f9', padding: '3px', borderRadius: '8px', gap: '3px', border: '1px solid #e2e8f0' }}>
-            <button 
-              className={`filter-btn ${timeRange === 'shift' ? 'active' : ''}`} 
-              onClick={() => handleRangeChange('shift')}
-              style={{ fontSize: '11px', height: '28px', padding: '0 12px', fontWeight: timeRange === 'shift' ? 700 : 500, cursor: 'pointer' }}
-            >
-              Shift A (Live)
-            </button>
-            <button 
-              className={`filter-btn ${timeRange === 'week' ? 'active' : ''}`} 
-              onClick={() => handleRangeChange('week')}
-              style={{ fontSize: '11px', height: '28px', padding: '0 12px', fontWeight: timeRange === 'week' ? 700 : 500, cursor: 'pointer' }}
-            >
-              This Week
-            </button>
-            <button 
-              className={`filter-btn ${timeRange === 'month' ? 'active' : ''}`} 
-              onClick={() => handleRangeChange('month')}
-              style={{ fontSize: '11px', height: '28px', padding: '0 12px', fontWeight: timeRange === 'month' ? 700 : 500, cursor: 'pointer' }}
-            >
-              Month to Date
-            </button>
-          </div>
-          <Button variant="secondary" icon="search" onClick={onOpenSearch}>Search (Ctrl K)</Button>
-          <Button variant="secondary" icon="qr" onClick={onOpenScanner}>Scan Barcode</Button>
-          <div className="live-pill"><span/> MySQL Stream Active</div>
+        <div className="head-actions">
+          <div className="live-pill"><span/> {L('بيانات حية', 'Live DB')}</div>
+          <button className="btn-ghost" onClick={onOpenSearch}><Icon name="search" size={14}/>{L('بحث سريع', 'Search')}</button>
+          <button className="btn-ghost" onClick={onOpenScanner}><Icon name="qr" size={14}/>{L('مسح QR', 'Scan QR')}</button>
+          {canOpen('formulation') && (
+            <button className="btn-primary" onClick={() => navigate('formulation')}><Icon name="flask" size={14}/>{L('بدء تشغيلة إنتاج', 'Launch Batch')}</button>
+          )}
         </div>
       </div>
 
-      {/* 2. FACILITY & CLEANROOM ENVIRONMENTAL TELEMETRY RIBBON */}
-      <div className="dash-telemetry-strip">
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-          <span className="telemetry-dot"/>
-          <strong style={{ color: '#f8fafc', letterSpacing: '0.5px', textTransform: 'uppercase', fontSize: '10px' }}>
-            Cleanroom Telemetry (ISO 22716):
-          </strong>
-        </div>
+      <CycleBar currentPage="dashboard" navigate={(id) => canOpen(id) ? navigate(id) : notify(L('غير مصرح لهذا الدور بفتح هذه المرحلة', 'Module restricted for your role'))}/>
 
-        {(data.cleanrooms || []).map((cr, idx) => (
-          <div key={idx} className="telemetry-item">
-            <span style={{ color: '#94a3b8' }}>{cr.suite.split('(')[0]}:</span>
-            <strong style={{ color: '#e2e8f0', fontFamily: 'monospace' }}>{cr.temp} · {cr.humidity} · {cr.pressure}</strong>
-            <span style={{ color: '#34d399', fontSize: '9px', fontWeight: 700 }}>✓ {cr.status}</span>
-          </div>
-        ))}
-
-        <div className="telemetry-item" style={{ borderLeft: '1px solid #334155', paddingLeft: '12px' }}>
-          <span style={{ color: '#94a3b8' }}>Plant OEE Benchmark:</span>
-          <strong style={{ color: '#38bdf8' }}>{oee.overall}% World-Class</strong>
-        </div>
-      </div>
-
-      {/* 3. HERO BALANCED 6-KPI CARDS WITH EMBEDDED SPARKLINES */}
-      <div className="dash-hero-grid">
-        {(activeMetrics || []).map((m, i) => (
-          <div className={`dash-kpi-card ${m.tone || 'blue'}`} key={m.label}>
-            <div>
-              <div className="dash-kpi-header">
-                <span className="dash-kpi-title">{m.label}</span>
-                <div className={`dash-kpi-icon ${m.tone || 'blue'}`}>
-                  <Icon name={m.icon} size={15}/>
-                </div>
-              </div>
-              <div className="dash-kpi-val">{m.value}</div>
+      {/* 6 Stage Luxury KPI Cards */}
+      <div className="kpi-strip-6">
+        {stageCards.map(c => (
+          <button
+            key={c.id}
+            className={`kpi-stage-card tone-${c.tone}`}
+            onClick={() => canOpen(c.id) ? navigate(c.id) : notify(L('غير مصرح لدورك بهذه الشاشة', 'Restricted for your role'))}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <span className="kpi-stage-num">{L(`المرحلة ${c.num}`, `STAGE ${c.num}`)}</span>
+              <span style={{ fontSize: 12, color: 'var(--stone-400)' }}>→</span>
             </div>
-
-            <div>
-              <div className="dash-sparkline-wrap">
-                <Sparkline 
-                  points={m.spark || [20, 35, 45, 55, 60, 70, 85]} 
-                  color={
-                    m.tone === 'blue' ? '#3b82f6' :
-                    m.tone === 'indigo' ? '#6366f1' :
-                    m.tone === 'green' ? '#10b981' :
-                    m.tone === 'amber' ? '#f59e0b' :
-                    m.tone === 'rose' ? '#f43f5e' : '#a855f7'
-                  }
-                  id={`hero-spark-${i}`}
-                />
-              </div>
-
-              <div className="dash-kpi-footer">
-                <span>{m.detail}</span>
-                <span className={`dash-kpi-delta ${m.deltaTone || 'up'}`}>{m.delta}</span>
-              </div>
-            </div>
-          </div>
+            <div className="kpi-stage-val">{c.val}</div>
+            <div className="kpi-stage-title">{c.title}</div>
+            <div className="kpi-stage-sub">{c.sub}</div>
+          </button>
         ))}
       </div>
 
-      {/* 4. VISUAL DATA CHARTS SHOWCASE: WEEKLY OUTPUT & INVENTORY BREAKDOWN */}
-      <div className="dash-charts-grid">
-        
-        {/* CHART 1: PRODUCTION OUTPUT & QUALITY YIELD AREA CHART */}
-        <div className="chart-card">
-          <div className="chart-header">
+      {/* Main Split: Active Production Lines + Live Attention Alerts */}
+      <div className="erp-grid-2" style={{ marginBottom: 16 }}>
+        <div className="card card-pad">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 14 }}>
             <div>
-              <h3>{timeRange === 'shift' ? 'Shift A Compounding Output & Live Yield' : timeRange === 'month' ? 'Monthly Cumulative Production Output & Yield' : 'Plant Production Output & Quality First-Time Yield'}</h3>
-              <p>{currentRangeData.chartSubtitle}</p>
+              <h3 style={{ fontSize: 15, fontWeight: 800, color: 'var(--noir-950)' }}>{L('حالة تشغيلات الإنتاج (MES)', 'Production Batches (MES)')}</h3>
+              <span style={{ fontSize: 12, color: 'var(--stone-500)' }}>{L('تقدم خطوات الوزن والصرف الفعلي على الخطوط', 'Live eBMR dispensing progress across plant lines')}</span>
             </div>
-            
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <div style={{ display: 'inline-flex', background: '#f1f5f9', padding: '2px', borderRadius: '6px', gap: '2px' }}>
-                <button 
-                  className={`filter-btn ${activeChartMetric === 'output' ? 'active' : ''}`}
-                  style={{ height: '24px', fontSize: '10px', padding: '0 8px' }}
-                  onClick={() => setActiveChartMetric('output')}
-                >
-                  Volume (L)
-                </button>
-                <button 
-                  className={`filter-btn ${activeChartMetric === 'yield' ? 'active' : ''}`}
-                  style={{ height: '24px', fontSize: '10px', padding: '0 8px' }}
-                  onClick={() => setActiveChartMetric('yield')}
-                >
-                  Yield (%)
-                </button>
-              </div>
-
-              <div style={{ display: 'flex', alignItems: 'center', gap: '10px', fontSize: '10px', marginLeft: '6px' }}>
-                <span style={{ display: 'flex', alignItems: 'center', gap: '4px', color: '#4338ca', fontWeight: 600 }}>
-                  <span style={{ width: '8px', height: '8px', borderRadius: '2px', background: '#4f46e5' }}/> Actual
-                </span>
-                <span style={{ display: 'flex', alignItems: 'center', gap: '4px', color: '#059669', fontWeight: 600 }}>
-                  <span style={{ width: '12px', height: '2px', background: '#10b981', display: 'inline-block' }}/> Target
-                </span>
-              </div>
-            </div>
+            {canOpen('dispensing') && (
+              <button className="btn-ghost" onClick={() => navigate('dispensing')}>{L('شاشة الوزن', 'Dispensing')}</button>
+            )}
           </div>
-
-          <div className="chart-body" style={{ padding: '12px 18px 10px' }}>
-            {/* Top KPI row inside chart */}
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '10px', background: '#f8fafc', padding: '8px 14px', borderRadius: '8px', border: '1px solid #f1f5f9', marginBottom: '12px' }}>
-              <div>
-                <span style={{ fontSize: '9px', color: '#64748b', textTransform: 'uppercase', fontWeight: 700 }}>Total Weekly Volume</span>
-                <div style={{ fontSize: '16px', fontWeight: 800, color: '#0f172a' }}>{totalOutputLiters.toLocaleString()} L</div>
-              </div>
-              <div>
-                <span style={{ fontSize: '9px', color: '#64748b', textTransform: 'uppercase', fontWeight: 700 }}>Target Attainment</span>
-                <div style={{ fontSize: '16px', fontWeight: 800, color: '#059669' }}>
-                  {((totalOutputLiters / totalTargetLiters) * 100).toFixed(1)}% (+{totalOutputLiters - totalTargetLiters} L)
-                </div>
-              </div>
-              <div>
-                <span style={{ fontSize: '9px', color: '#64748b', textTransform: 'uppercase', fontWeight: 700 }}>First-Pass Quality Yield</span>
-                <div style={{ fontSize: '16px', fontWeight: 800, color: '#4f46e5' }}>{avgYieldRate}% RFT</div>
-              </div>
-            </div>
-
-            {/* SVG Interactive Area Chart */}
-            <div style={{ position: 'relative', height: '170px' }}>
-              <svg width="100%" height="100%" viewBox={`0 0 ${chartW} ${chartH}`} preserveAspectRatio="none" style={{ overflow: 'visible' }}>
-                <defs>
-                  <linearGradient id="prodAreaGrad" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stopColor="#4f46e5" stopOpacity="0.28" />
-                    <stop offset="100%" stopColor="#4f46e5" stopOpacity="0.0" />
-                  </linearGradient>
-                </defs>
-
-                {/* Horizontal Guide Lines */}
-                {[0, 0.25, 0.5, 0.75, 1].map((pct, i) => {
-                  const y = padT + pct * usableH;
-                  const labelVal = Math.round(maxVal - pct * (maxVal - minVal));
-                  return (
-                    <g key={i}>
-                      <line x1={padL} y1={y} x2={chartW - padR} y2={y} stroke="#f1f5f9" strokeWidth="1" strokeDasharray="3 3"/>
-                      <text x={padL - 6} y={y + 3} fill="#94a3b8" fontSize="8" textAnchor="end" fontFamily="sans-serif">
-                        {activeChartMetric === 'output' ? labelVal : labelVal + '%'}
-                      </text>
-                    </g>
-                  );
-                })}
-
-                {/* Area and Line Paths */}
-                <path d={actualAreaD} fill="url(#prodAreaGrad)" />
-                <path d={targetPathD} fill="none" stroke="#10b981" strokeWidth="2" strokeDasharray="4 4" opacity="0.85" />
-                <path d={actualPathD} fill="none" stroke="#4f46e5" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
-
-                {/* Data Points with Hover Interaction */}
-                {actualPoints.map((pt, i) => (
-                  <g key={i}>
-                    {/* Day label */}
-                    <text x={pt.x} y={chartH - 8} fill="#64748b" fontSize="9" fontWeight="600" textAnchor="middle" fontFamily="sans-serif">
-                      {pt.item.day}
-                    </text>
-
-                    {/* Point Circle */}
-                    <circle 
-                      cx={pt.x} 
-                      cy={pt.y} 
-                      r={hoveredPoint && hoveredPoint.item.day === pt.item.day ? '6' : '4'} 
-                      fill="#ffffff" 
-                      stroke="#4f46e5" 
-                      strokeWidth="2.5"
-                      style={{ cursor: 'pointer', transition: 'r .15s ease' }}
-                      onMouseEnter={() => setHoveredPoint(pt)}
-                      onMouseLeave={() => setHoveredPoint(null)}
-                    />
-                  </g>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>{L('الخط / التشغيلة', 'Line / Batch')}</th>
+                  <th>{L('المنتج', 'Product')}</th>
+                  <th>{L('التقدم', 'Progress')}</th>
+                  <th>{L('الحالة', 'Status')}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {lines.length === 0 ? (
+                  <tr><td colSpan="4" style={{ textAlign: 'center', color: 'var(--stone-400)', padding: 20 }}>{L('لا توجد تشغيلات حالياً', 'No active batches')}</td></tr>
+                ) : lines.slice(0, 6).map(l => (
+                  <tr
+                    key={l.batch}
+                    style={{ cursor: 'pointer' }}
+                    onClick={() => {
+                      const target = l.status === 'Completed' ? 'quality' : 'dispensing';
+                      if (canOpen(target)) navigate(target);
+                    }}
+                  >
+                    <td>
+                      <span className="badge" style={{ marginInlineEnd: 6 }}>{l.line}</span>
+                      <strong style={{ color: 'var(--noir-900)' }}>{l.batch}</strong>
+                    </td>
+                    <td>{l.product}</td>
+                    <td style={{ minWidth: 130 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <div style={{ flex: 1, height: 7, background: 'var(--stone-150)', borderRadius: 4, overflow: 'hidden' }}>
+                          <div style={{ width: `${l.progress}%`, height: '100%', background: l.progress >= 100 ? 'var(--emerald)' : 'var(--gold)' }}/>
+                        </div>
+                        <span style={{ fontSize: 11, fontWeight: 800, fontVariantNumeric: 'tabular-nums' }}>{l.progress}%</span>
+                      </div>
+                    </td>
+                    <td><Status type={l.tone}>{l.status}</Status></td>
+                  </tr>
                 ))}
-              </svg>
-
-              {/* Hover Tooltip Popup */}
-              {hoveredPoint && (
-                <div style={{
-                  position: 'absolute',
-                  left: `${(hoveredPoint.x / chartW) * 100}%`,
-                  top: `${hoveredPoint.y - 12}px`,
-                  transform: 'translate(-50%, -100%)',
-                  background: '#0f172a',
-                  color: 'white',
-                  padding: '6px 10px',
-                  borderRadius: '6px',
-                  fontSize: '10px',
-                  boxShadow: '0 4px 14px rgba(0,0,0,0.25)',
-                  pointerEvents: 'none',
-                  zIndex: 20,
-                  whiteSpace: 'nowrap'
-                }}>
-                  <div style={{ fontWeight: 700, color: '#38bdf8' }}>{hoveredPoint.item.day} Production</div>
-                  <div>Actual Output: <strong>{hoveredPoint.item.output} L</strong></div>
-                  <div>Target: <span style={{ color: '#94a3b8' }}>{hoveredPoint.item.target} L</span></div>
-                  <div>Quality Yield: <strong style={{ color: '#34d399' }}>{hoveredPoint.item.yield}%</strong></div>
-                </div>
-              )}
-            </div>
+              </tbody>
+            </table>
           </div>
         </div>
 
-        {/* CHART 2: INVENTORY ASSETS VALUATION & OEE BREAKDOWN */}
-        <div className="chart-card">
-          <div className="chart-header">
+        {/* Live DB Attention Feed */}
+        <div className="card" style={{ overflow: 'hidden' }}>
+          <div className="section-heading">
             <div>
-              <h3>Inventory Financial Worth & OEE</h3>
-              <p>Warehouse ledger valuation & overall plant efficiency</p>
+              <h2>{L('تنبيهات تتطلب إجراء (حية)', 'Needs Attention (Live)')}</h2>
+              <p>{L('مرتبة حسب الأولوية من قاعدة البيانات', 'Prioritized live operational alerts')}</p>
             </div>
-            <span style={{ fontSize: '11px', fontWeight: 800, color: '#047857', background: '#ecfdf5', padding: '3px 8px', borderRadius: '6px' }}>
-              Total: €{Number(breakdown.total || 0).toLocaleString()}
-            </span>
+            <span className="count-badge">{attention.length}</span>
           </div>
-
-          <div className="chart-body" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
-            
-            {/* Donut Chart & Category Breakdown */}
-            <div style={{ display: 'grid', gridTemplateColumns: '130px 1fr', gap: '16px', alignItems: 'center' }}>
-              
-              {/* SVG Donut */}
-              <div style={{ position: 'relative', width: '130px', height: '130px' }}>
-                <svg width="130" height="130" viewBox="0 0 130 130">
-                  <circle cx="65" cy="65" r={donutR} fill="none" stroke="#f1f5f9" strokeWidth="16" />
-                  
-                  {/* Raw Materials Slice (Indigo) */}
-                  <circle 
-                    cx="65" 
-                    cy="65" 
-                    r={donutR} 
-                    fill="none" 
-                    stroke="#4f46e5" 
-                    strokeWidth="16"
-                    strokeDasharray={`${rawLength} ${donutC - rawLength}`}
-                    strokeDashoffset={rawOffset}
-                    transform="rotate(-90 65 65)"
-                    style={{ transition: 'stroke-width .2s ease', cursor: 'pointer' }}
-                    onMouseEnter={() => setDonutHover('raw')}
-                    onMouseLeave={() => setDonutHover(null)}
-                  />
-
-                  {/* Packaging Slice (Amber) */}
-                  <circle 
-                    cx="65" 
-                    cy="65" 
-                    r={donutR} 
-                    fill="none" 
-                    stroke="#f59e0b" 
-                    strokeWidth="16"
-                    strokeDasharray={`${pkgLength} ${donutC - pkgLength}`}
-                    strokeDashoffset={pkgOffset}
-                    transform="rotate(-90 65 65)"
-                    style={{ transition: 'stroke-width .2s ease', cursor: 'pointer' }}
-                    onMouseEnter={() => setDonutHover('pkg')}
-                    onMouseLeave={() => setDonutHover(null)}
-                  />
-
-                  {/* Finished Goods Slice (Green) */}
-                  <circle 
-                    cx="65" 
-                    cy="65" 
-                    r={donutR} 
-                    fill="none" 
-                    stroke="#10b981" 
-                    strokeWidth="16"
-                    strokeDasharray={`${fgLength} ${donutC - fgLength}`}
-                    strokeDashoffset={fgOffset}
-                    transform="rotate(-90 65 65)"
-                    style={{ transition: 'stroke-width .2s ease', cursor: 'pointer' }}
-                    onMouseEnter={() => setDonutHover('fg')}
-                    onMouseLeave={() => setDonutHover(null)}
-                  />
-                </svg>
-
-                {/* Center Value */}
-                <div style={{ position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', pointerEvents: 'none' }}>
-                  <span style={{ fontSize: '9px', fontWeight: 700, color: '#64748b' }}>TOTAL ASSETS</span>
-                  <strong style={{ fontSize: '13px', color: '#0f172a', fontWeight: 800 }}>€{(breakdown.total / 1000).toFixed(1)}k</strong>
-                </div>
-              </div>
-
-              {/* Interactive Legend with Progress Bars */}
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                <div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', marginBottom: '2px' }}>
-                    <span style={{ color: '#0f172a', fontWeight: 600 }}>🧪 Raw Materials</span>
-                    <strong>€{Number(breakdown.raw_materials || 0).toLocaleString()} ({rawPct.toFixed(0)}%)</strong>
-                  </div>
-                  <div style={{ height: '5px', background: '#e2e8f0', borderRadius: '4px', overflow: 'hidden' }}>
-                    <div style={{ width: `${rawPct}%`, height: '100%', background: '#4f46e5' }}/>
-                  </div>
-                </div>
-
-                <div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', marginBottom: '2px' }}>
-                    <span style={{ color: '#0f172a', fontWeight: 600 }}>📦 Packaging & Bottles</span>
-                    <strong>€{Number(breakdown.packaging || 0).toLocaleString()} ({pkgPct.toFixed(0)}%)</strong>
-                  </div>
-                  <div style={{ height: '5px', background: '#e2e8f0', borderRadius: '4px', overflow: 'hidden' }}>
-                    <div style={{ width: `${pkgPct}%`, height: '100%', background: '#f59e0b' }}/>
-                  </div>
-                </div>
-
-                <div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', marginBottom: '2px' }}>
-                    <span style={{ color: '#0f172a', fontWeight: 600 }}>✨ Finished Products</span>
-                    <strong>€{Number(breakdown.finished_goods || 0).toLocaleString()} ({fgPct.toFixed(0)}%)</strong>
-                  </div>
-                  <div style={{ height: '5px', background: '#e2e8f0', borderRadius: '4px', overflow: 'hidden' }}>
-                    <div style={{ width: `${fgPct}%`, height: '100%', background: '#10b981' }}/>
-                  </div>
-                </div>
-              </div>
-
+          {attention.length === 0 ? (
+            <div style={{ padding: 28, textAlign: 'center', color: 'var(--emerald-dark)', fontSize: 13, fontWeight: 600 }}>
+              ✓ {L('جميع العمليات مستقرة ولا توجد تنبيهات معلقة', 'All GMP controls nominal — zero pending alerts')}
             </div>
-
-            {/* OEE 3-Factor Radial Strip */}
-            <div style={{ borderTop: '1px solid #f1f5f9', paddingTop: '10px', marginTop: '12px', display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '8px', textAlign: 'center' }}>
-              <div style={{ background: '#f8fafc', padding: '6px', borderRadius: '6px', border: '1px solid #f1f5f9' }}>
-                <span style={{ fontSize: '9px', color: '#64748b', display: 'block', textTransform: 'uppercase', fontWeight: 700 }}>Line Availability</span>
-                <strong style={{ fontSize: '13px', color: '#2563eb' }}>{oee.availability}%</strong>
-              </div>
-              <div style={{ background: '#f8fafc', padding: '6px', borderRadius: '6px', border: '1px solid #f1f5f9' }}>
-                <span style={{ fontSize: '9px', color: '#64748b', display: 'block', textTransform: 'uppercase', fontWeight: 700 }}>Run Performance</span>
-                <strong style={{ fontSize: '13px', color: '#d97706' }}>{oee.performance}%</strong>
-              </div>
-              <div style={{ background: '#f8fafc', padding: '6px', borderRadius: '6px', border: '1px solid #f1f5f9' }}>
-                <span style={{ fontSize: '9px', color: '#64748b', display: 'block', textTransform: 'uppercase', fontWeight: 700 }}>Quality Rate</span>
-                <strong style={{ fontSize: '13px', color: '#059669' }}>{oee.quality}%</strong>
-              </div>
-            </div>
-
-          </div>
-        </div>
-
-      </div>
-
-      {/* 5. QUICK COMMAND & OPERATIONS HUB */}
-      <div className="section-card" style={{ marginBottom: '16px', overflow: 'hidden' }}>
-        <div className="section-heading" style={{ background: '#fafbfc' }}>
-          <div>
-            <h2>Manufacturing Command Operations Hub</h2>
-            <p>Access active shop-floor modules and regulated GMP workflows</p>
-          </div>
-          <span style={{ fontSize: '10px', color: '#64748b', fontWeight: 600 }}>5 Core Operational Centers</span>
-        </div>
-
-        <div style={{ padding: '14px 16px', background: 'white' }}>
-          <div className="dash-quick-grid">
-            
-            <button className="dash-quick-btn" onClick={() => navigate('inventory')}>
-              <div className="dash-quick-icon" style={{ background: '#eff6ff', color: '#2563eb' }}>
-                <Icon name="boxes" size={18}/>
-              </div>
-              <div className="dash-quick-text">
-                <strong>New Goods Receipt</strong>
-                <small>Receive & quarantine materials</small>
-              </div>
+          ) : attention.map((a, idx) => (
+            <button
+              key={`${a.code}-${idx}`}
+              className="attention-item"
+              onClick={() => {
+                if (a.target && canOpen(a.target)) navigate(a.target);
+                else notify(L('غير مصرح لدورك بهذه الشاشة', 'Restricted for your role'));
+              }}
+            >
+              <span className={`attention-mark ${a.tone}`}/>
+              <span>
+                <strong>{a.title}</strong>
+                <small>{a.code} · {a.due}</small>
+              </span>
+              <span className="badge badge-neutral">{a.priority}</span>
             </button>
-
-            <button className="dash-quick-btn" onClick={() => navigate('procurement')}>
-              <div className="dash-quick-icon" style={{ background: '#eef2ff', color: '#4f46e5' }}>
-                <Icon name="file" size={18}/>
-              </div>
-              <div className="dash-quick-text">
-                <strong>Procurement & POs</strong>
-                <small>Vendors, invoices & pricing</small>
-              </div>
-            </button>
-
-            <button className="dash-quick-btn" onClick={() => navigate('formulation')}>
-              <div className="dash-quick-icon" style={{ background: '#faf5ff', color: '#9333ea' }}>
-                <Icon name="flask" size={18}/>
-              </div>
-              <div className="dash-quick-text">
-                <strong>Formulation Studio</strong>
-                <small>R&D recipes & scaling lines</small>
-              </div>
-            </button>
-
-            <button className="dash-quick-btn" onClick={() => navigate('dispensing')}>
-              <div className="dash-quick-icon" style={{ background: '#fffbeb', color: '#d97706' }}>
-                <Icon name="scale" size={18}/>
-              </div>
-              <div className="dash-quick-text">
-                <strong>Dispensing & eBMR</strong>
-                <small>Mettler Toledo weighing station</small>
-              </div>
-            </button>
-
-            <button className="dash-quick-btn" onClick={() => navigate('quality')}>
-              <div className="dash-quick-icon" style={{ background: '#ecfdf5', color: '#059669' }}>
-                <Icon name="shield" size={18}/>
-              </div>
-              <div className="dash-quick-text">
-                <strong>Quality & Release</strong>
-                <small>Assays, COA & lab release</small>
-              </div>
-            </button>
-
-          </div>
-        </div>
-      </div>
-
-      {/* 6. LOWER SHOP FLOOR MONITOR & RISK RADAR */}
-      <div className="dashboard-lower">
-        
-        {/* LEFT: TODAY'S PRODUCTION LINES (LIVE MES GANTT) */}
-        <div className="section-card" style={{ overflow: 'hidden' }}>
-          <div className="section-heading" style={{ background: '#fafbfc' }}>
-            <div>
-              <h2>Live MES Production Floor Monitor</h2>
-              <p>Active lines connected to automated bulk mixers & packaging lines</p>
-            </div>
-            <span style={{ fontSize: '10px', color: '#059669', background: '#ecfdf5', padding: '3px 8px', borderRadius: '4px', fontWeight: 700 }}>
-              ● 3 Lines Active
-            </span>
-          </div>
-
-          <div className="timeline-head" style={{ gridTemplateColumns: '230px 1fr 140px 90px' }}>
-            <span>Line / Product / Batch</span>
-            <div><span>06:00 (Shift Start)</span><span>12:00</span><span>18:00 (Shift End)</span></div>
-            <span>Current Stage</span>
-            <span style={{ textAlign: 'right' }}>Actions</span>
-          </div>
-
-          {data.lines.map(line => (
-            <div className="timeline-row" key={line.line} style={{ gridTemplateColumns: '230px 1fr 140px 90px' }}>
-              
-              <div className="line-name">
-                <b style={{ fontWeight: 800 }}>{line.line}</b>
-                <span>
-                  <strong style={{ fontSize: '11px', color: '#0f172a' }}>{line.product}</strong>
-                  <small style={{ color: '#4f46e5', fontWeight: 600 }}>{line.batch} · {line.operator}</small>
-                </span>
-              </div>
-
-              <div className="timeline-track" style={{ borderRadius: '4px', overflow: 'hidden' }}>
-                <div className={`timeline-bar bar-${line.tone}`} style={{ width: `${line.progress}%`, minWidth: '80px', transition: 'width 0.4s ease' }}>
-                  <span style={{ fontSize: '8px', fontWeight: 800 }}>{line.status}</span>
-                  <b>{line.progress}%</b>
-                </div>
-              </div>
-
-              <div>
-                <span style={{ fontSize: '10px', fontWeight: 600, color: '#334155', display: 'block', lineHeight: '1.2' }}>
-                  {line.stage}
-                </span>
-              </div>
-
-              <div style={{ textAlign: 'right' }}>
-                <button 
-                  className="btn btn-secondary" 
-                  style={{ height: '26px', padding: '0 8px', fontSize: '9px', borderColor: '#c7d2fe', color: '#4338ca' }}
-                  onClick={() => navigate('dispensing')}
-                  title="Open live batch execution in Dispensing & MES"
-                >
-                  Open MES ↗
-                </button>
-              </div>
-
-            </div>
           ))}
         </div>
+      </div>
 
-        {/* RIGHT: RISK RADAR & IMMEDIATE ATTENTION */}
-        <div className="section-card attention-card" style={{ overflow: 'hidden' }}>
-          <div className="section-heading" style={{ background: '#fafbfc' }}>
+      {/* Bottom Split: Inventory Valuation Breakdown + Product Demand Ranking */}
+      <div className="erp-grid-equal">
+        <div className="card card-pad">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 12 }}>
             <div>
-              <h2>Immediate Attention Radar</h2>
-              <p>Risk-prioritized queue for GMP compliance</p>
+              <h3 style={{ fontSize: 15, fontWeight: 800 }}>{L('تقييم أصول المخزون الحالي', 'Live Inventory Valuation')}</h3>
+              <span style={{ fontSize: 12, color: 'var(--stone-500)' }}>{L('محسوب مباشرة من أرصدة اللوتات وتكلفة الوحدة', 'Calculated from live lot balances & unit cost')}</span>
             </div>
-            <span className="count-badge" style={{ background: '#fef2f2', color: '#b91c1c', border: '1px solid #fecaca' }}>
-              {(data.attention || []).length}
-            </span>
+            <strong style={{ fontSize: 19, color: 'var(--gold-dark)', fontVariantNumeric: 'tabular-nums' }}>€{Number(val.total || 0).toLocaleString()}</strong>
           </div>
-
-          <div style={{ padding: '8px 12px' }}>
-            {(data.attention || []).map((a, idx) => (
-              <div key={idx} className="attention-item" style={{ padding: '10px 8px', borderBottom: idx < data.attention.length - 1 ? '1px solid #f1f5f9' : 'none' }}>
-                <span className={`attention-mark ${a.tone}`}/>
-                <span style={{ flex: 1, minWidth: 0 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                    <strong style={{ fontSize: '11px', color: '#0f172a' }}>{a.title}</strong>
-                    {a.priority && (
-                      <span style={{ fontSize: '8px', fontWeight: 800, padding: '1px 5px', borderRadius: '4px', background: a.tone === 'danger' ? '#fee2e2' : a.tone === 'warning' ? '#fef3c7' : '#e0e7ff', color: a.tone === 'danger' ? '#b91c1c' : a.tone === 'warning' ? '#b45309' : '#3730a3' }}>
-                        {a.priority}
-                      </span>
-                    )}
-                  </div>
-                  <small style={{ fontSize: '9px', color: '#64748b', display: 'block', marginTop: '2px' }}>{a.code}</small>
-                </span>
-                <b style={{ fontSize: '9px', color: a.tone === 'danger' ? '#b91c1c' : a.tone === 'warning' ? '#b45309' : '#2563eb', whiteSpace: 'nowrap' }}>
-                  {a.due}
-                </b>
-              </div>
-            ))}
-          </div>
-
-          <div style={{ background: '#f8fafc', padding: '10px 14px', borderTop: '1px solid #f1f5f9', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span style={{ fontSize: '10px', color: '#64748b' }}>Shift A QA Lead: Elena Rossi</span>
-            <button 
-              className="lot-link" 
-              style={{ fontSize: '10px', fontWeight: 700 }}
-              onClick={() => navigate('quality')}
-            >
-              QA Laboratory Review ↗
-            </button>
+          <div className="valuation-grid-3">
+            <div style={{ padding: '10px 12px', borderRadius: 9, background: 'var(--sapphire-light)', border: '1px solid #c9dced' }}>
+              <div style={{ fontSize: 11, color: 'var(--sapphire)', fontWeight: 700 }}>{L('مواد خام', 'Raw Materials')}</div>
+              <div style={{ fontSize: 16, fontWeight: 800, marginTop: 3 }}>€{Number(val.raw_materials || 0).toLocaleString()}</div>
+            </div>
+            <div style={{ padding: '10px 12px', borderRadius: 9, background: 'var(--gold-light)', border: '1px solid var(--gold-border)' }}>
+              <div style={{ fontSize: 11, color: 'var(--gold-dark)', fontWeight: 700 }}>{L('تعبئة وتغليف', 'Packaging')}</div>
+              <div style={{ fontSize: 16, fontWeight: 800, marginTop: 3 }}>€{Number(val.packaging || 0).toLocaleString()}</div>
+            </div>
+            <div style={{ padding: '10px 12px', borderRadius: 9, background: 'var(--emerald-light)', border: '1px solid #bfe7d7' }}>
+              <div style={{ fontSize: 11, color: 'var(--emerald-dark)', fontWeight: 700 }}>{L('منتج تام', 'Finished Goods')}</div>
+              <div style={{ fontSize: 16, fontWeight: 800, marginTop: 3 }}>€{Number(val.finished_goods || 0).toLocaleString()}</div>
+            </div>
           </div>
         </div>
 
+        <div className="card card-pad">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 12 }}>
+            <div>
+              <h3 style={{ fontSize: 15, fontWeight: 800 }}>{L('مؤشر الطلب على المنتجات', 'Product Demand Ranking')}</h3>
+              <span style={{ fontSize: 12, color: 'var(--stone-500)' }}>{L('بناءً على طلبات العملاء المسجلة', 'Based on recorded customer sales orders')}</span>
+            </div>
+            {canOpen('trace') && <button className="btn-ghost" onClick={() => navigate('trace')}>{L('المبيعات', 'Sales')}</button>}
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: leastProduct ? 'repeat(auto-fit, minmax(180px, 1fr))' : '1fr', gap: 10 }}>
+            {topProduct && (
+              <div style={{ padding: '10px 12px', borderRadius: 9, background: 'var(--emerald-light)', border: '1px solid #a7f3d0' }}>
+                <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--emerald-dark)' }}>🔥 {L('الأعلى طلباً', 'Highest Demand')}</div>
+                <div style={{ fontSize: 13.5, fontWeight: 800, color: 'var(--noir-950)', marginTop: 3 }}>{topProduct.product_name}</div>
+                <div style={{ fontSize: 11.5, color: 'var(--emerald-dark)' }}>{Number(topProduct.total_demanded).toLocaleString()} ({topProduct.order_count} {L('طلبات', 'orders')})</div>
+              </div>
+            )}
+            {leastProduct && (
+              <div style={{ padding: '10px 12px', borderRadius: 9, background: 'var(--amber-light)', border: '1px solid #fde68a' }}>
+                <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--amber-dark)' }}>📉 {L('الأقل طلباً', 'Lowest Demand')}</div>
+                <div style={{ fontSize: 13.5, fontWeight: 800, color: 'var(--noir-950)', marginTop: 3 }}>{leastProduct.product_name}</div>
+                <div style={{ fontSize: 11.5, color: 'var(--amber-dark)' }}>{Number(leastProduct.total_demanded).toLocaleString()} ({leastProduct.order_count} {L('طلبات', 'orders')})</div>
+              </div>
+            )}
+          </div>
+        </div>
       </div>
-
     </div>
   );
 }

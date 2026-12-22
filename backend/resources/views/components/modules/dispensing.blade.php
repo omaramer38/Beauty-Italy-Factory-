@@ -1,563 +1,765 @@
 @verbatim
-// Dispensing & eBMR Component (Enhanced Tablet Mode & Manual Override)
-function Dispensing({ notify, initialBatchNumber, onOpenScanner }) {
-  const [batch, setBatch] = useState(null);
-  const [steps, setSteps] = useState([]);
-  const [allBatches, setAllBatches] = useState([]);
-  const [currentBatchNumber, setCurrentBatchNumber] = useState(initialBatchNumber || 'B-25-0415');
-  const [activeStepIdx, setActiveStepIdx] = useState(1);
-  
-  // Scale Telemetry & Override States
-  const [liveWeight, setLiveWeight] = useState(50.042);
-  const [tareWeight, setTareWeight] = useState(0.000);
-  const [isTareActive, setIsTareActive] = useState(false);
-  
-  // Manual Override States
-  const [isManualMode, setIsManualMode] = useState(false);
-  const [manualWeight, setManualWeight] = useState('50.042');
-  const [manualReason, setManualReason] = useState('Physical scale display reading verified manually (discrepancy override)');
-  
-  // Deviation Reporting State
-  const [devModal, setDevModal] = useState(false);
-  const [devReason, setDevReason] = useState('Weight exceeds approved recipe tolerance range');
+// Stage 4: Production & Weighing (Step-by-Step Guided eBMR + Web Serial Scale + Packaging Yield)
+function Dispensing({ notify, navigate, initialBatchNumber, onOpenScanner }) {
+  const { L } = useLang();
+  const [batchNumber, setBatchNumber] = useState(initialBatchNumber || 'default');
+  const [tab, setTab] = useState('active');
+  const [logFilter, setLogFilter] = useState('today');
+  const [logSearch, setLogSearch] = useState('');
+  const [logPage, setLogPage] = useState(1);
+  const logPageSize = 8;
+  const [data, setData] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [weights, setWeights] = useState({});
+  const [signingId, setSigningId] = useState(null);
+  const [manualOverride, setManualOverride] = useState(false);
+  const [manualReason, setManualReason] = useState('');
 
-  useEffect(() => {
-    fetch(`/api/v1/dispensing/${currentBatchNumber}`)
-      .then(res => res.json())
-      .then(data => {
-        setBatch(data.batch);
-        setSteps(data.steps || []);
-        setAllBatches(data.allBatches || []);
-        
-        // Set initial weight based on the active step
-        if (data.steps && data.steps.length > 0) {
-          const initialStep = data.steps[activeStepIdx] || data.steps[0];
-          const w = parseFloat(initialStep.actual_weight || initialStep.target_weight || 50.0);
-          setLiveWeight(w);
-          setManualWeight(w.toFixed(3));
-        }
-      });
-  }, [currentBatchNumber]);
+  // Scale connection (Web Serial API or Simulator)
+  const [scaleConnected, setScaleConnected] = useState(false);
+  const [scaleStatus, setScaleStatus] = useState('');
+  const scaleReaderRef = useRef(null);
 
-  if (!batch) return <div style={{ padding: '40px', textAlign: 'center' }}>Loading Electronic Batch Record...</div>;
+  // Packaging yield calculator at 100%
+  const [packWeightGrams, setPackWeightGrams] = useState(50);
+  const [actualPackedUnits, setActualPackedUnits] = useState('');
 
-  const activeStep = steps[activeStepIdx] || steps[0];
+  // Launch Saved Product Batch modal right inside Stage 4 (with Multiplier & Pieces scaling)
+  const [showLaunchModal, setShowLaunchModal] = useState(false);
+  const [launchSearch, setLaunchSearch] = useState('');
+  const [selectedFormulaCode, setSelectedFormulaCode] = useState('');
+  const [launchTargetSize, setLaunchTargetSize] = useState('');
+  const [launchTargetUnits, setLaunchTargetUnits] = useState('');
+  const [launchLineCode, setLaunchLineCode] = useState('L01');
+  const [launchAvail, setLaunchAvail] = useState(null);
+  const [launchLoading, setLaunchLoading] = useState(false);
+  const [launching, setLaunching] = useState(false);
 
-  // Weight Calculations (Gross, Tare, Net)
-  const grossScaleWeight = parseFloat(liveWeight) || 0;
-  const netScaleWeight = Math.max(0, parseFloat((grossScaleWeight - tareWeight).toFixed(3)));
-  
-  // Effective Dispensed Weight (Manual or Scale)
-  const effectiveWeight = isManualMode 
-    ? (parseFloat(manualWeight) || 0) 
-    : netScaleWeight;
+  const loadBatch = async (bn) => {
+    setLoading(true);
+    try {
+      const res = await fetch(`/api/v1/dispensing/${encodeURIComponent(bn || 'default')}`).then(r => r.json());
+      setData(res);
+      const initW = {};
+      (res.steps || []).forEach(s => { initW[s.id] = s.actual_weight ?? s.target_weight; });
+      setWeights(initW);
+    } catch (e) {}
+    setLoading(false);
+  };
 
-  const targetWeight = parseFloat(activeStep ? activeStep.target_weight : 0) || 0;
-  const tolPercent = parseFloat(activeStep ? activeStep.tolerance_percent : 0.50) || 0.50;
-  const minAllowed = targetWeight * (1 - tolPercent / 100);
-  const maxAllowed = targetWeight * (1 + tolPercent / 100);
-  
-  const delta = effectiveWeight - targetWeight;
-  const deltaPercent = targetWeight > 0 ? (delta / targetWeight) * 100 : 0;
-  
-  const isInTolerance = effectiveWeight >= minAllowed && effectiveWeight <= maxAllowed && effectiveWeight > 0;
-  const isUnder = effectiveWeight < minAllowed && effectiveWeight > 0;
-  const isOver = effectiveWeight > maxAllowed;
-  const isEmpty = effectiveWeight <= 0;
+  useEffect(() => { loadBatch(batchNumber); }, [batchNumber]);
+  useEffect(() => { setLogPage(1); }, [logFilter, logSearch]);
 
-  // Overall Batch Progress
-  const signedCount = steps.filter(s => s.is_signed).length;
-  const overallPercent = steps.length > 0 ? Math.round((signedCount / steps.length) * 100) : 0;
+  const activeStep = (data?.steps || []).find(s => !s.is_signed) || null;
 
-  // Gauge Fill and Color
-  let gaugePercent = 0;
-  if (targetWeight > 0) {
-    gaugePercent = Math.min(100, Math.max(0, (effectiveWeight / targetWeight) * 100));
-  }
-  let gaugeColor = '#94a3b8';
-  let statusBadge = { type: 'neutral', text: 'Waiting for weight...' };
-
-  if (isEmpty) {
-    gaugeColor = '#94a3b8';
-    statusBadge = { type: 'neutral', text: '0.000 kg · Scale Empty' };
-  } else if (isInTolerance) {
-    gaugeColor = '#10b981';
-    statusBadge = { type: 'approved', text: `Within Tolerance (${deltaPercent >= 0 ? '+' : ''}${deltaPercent.toFixed(3)}%) ✓` };
-  } else if (isUnder) {
-    gaugeColor = '#f59e0b';
-    statusBadge = { type: 'warning', text: `Under Target by ${(minAllowed - effectiveWeight).toFixed(3)} kg (${deltaPercent.toFixed(2)}%)` };
-  } else if (isOver) {
-    gaugeColor = '#ef4444';
-    statusBadge = { type: 'danger', text: `Over Target by +${(effectiveWeight - maxAllowed).toFixed(3)} kg (+${deltaPercent.toFixed(2)}%) ⚠️` };
-  }
-
-  // Step Selection
-  const handleSelectStep = (idx) => {
-    setActiveStepIdx(idx);
-    const st = steps[idx];
-    if (st) {
-      const w = parseFloat(st.actual_weight || st.target_weight || 50.0);
-      setLiveWeight(w);
-      setManualWeight(w.toFixed(3));
-      setTareWeight(0.000);
-      setIsTareActive(false);
+  const connectSerialScale = async () => {
+    if (!('serial' in navigator)) {
+      notify(L('المتصفح لا يدعم Web Serial — استخدم Chrome أو Edge، أو جرب القراءة التجريبية', 'Web Serial not supported — use Chrome/Edge or Simulate'));
+      return;
     }
-  };
+    try {
+      const port = await navigator.serial.requestPort();
+      await port.open({ baudRate: 9600 });
+      setScaleConnected(true);
+      setScaleStatus(L('متصل بالميزان (USB/Serial)', 'Scale Connected (USB/Serial)'));
+      notify(L('تم توصيل الميزان بنجاح — سيتم سحب القراءة تلقائياً', 'Scale connected!'));
 
-  // Tare & Zero
-  const handleTare = () => {
-    setTareWeight(grossScaleWeight);
-    setIsTareActive(true);
-    notify(`Tare Zeroed: Container weight (${grossScaleWeight.toFixed(3)} kg) deducted`);
-  };
+      const decoder = new TextDecoderStream();
+      port.readable.pipeTo(decoder.writable);
+      const reader = decoder.readable.getReader();
+      scaleReaderRef.current = reader;
 
-  const handleResetTare = () => {
-    setTareWeight(0.000);
-    setIsTareActive(false);
-    notify('Tare Reset: Showing Gross Scale Weight');
-  };
-
-  // Simulation Helpers for Dev/Testing
-  const setSimTarget = () => {
-    setLiveWeight(targetWeight);
-    setManualWeight(targetWeight.toFixed(3));
-  };
-  const setSimUnder = () => {
-    const val = parseFloat((targetWeight * 0.95).toFixed(3));
-    setLiveWeight(val);
-    setManualWeight(val.toFixed(3));
-  };
-  const setSimOver = () => {
-    const val = parseFloat((targetWeight * 1.03).toFixed(3));
-    setLiveWeight(val);
-    setManualWeight(val.toFixed(3));
-  };
-  const setSimZero = () => {
-    setLiveWeight(0.000);
-    setManualWeight('0.000');
-  };
-  const adjustSimWeight = (deltaKg) => {
-    const newVal = Math.max(0, parseFloat((effectiveWeight + deltaKg).toFixed(3)));
-    if (isManualMode) {
-      setManualWeight(newVal.toFixed(3));
-    } else {
-      setLiveWeight(parseFloat((newVal + tareWeight).toFixed(3)));
-    }
-  };
-
-  // Sign / Confirm Dispense Step
-  const handleSign = () => {
-    if (!activeStep) return;
-    fetch('/api/v1/dispensing/sign', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ 
-        stepId: activeStep.id, 
-        actualWeight: effectiveWeight, 
-        operator: 'Giulia Romano (Dispense Lead)',
-        isManual: isManualMode,
-        manualReason: isManualMode ? manualReason : '',
-        tareWeight: tareWeight,
-      })
-    })
-    .then(res => res.json())
-    .then(data => {
-      notify(data.message);
-      // Refresh batch & steps
-      fetch(`/api/v1/dispensing/${currentBatchNumber}`)
-        .then(res => res.json())
-        .then(d => {
-          setSteps(d.steps || []);
-          if (d.batch) setBatch(d.batch);
-          // Advance step if not at last step
-          if (activeStepIdx < (d.steps || []).length - 1) {
-            const nextIdx = activeStepIdx + 1;
-            setActiveStepIdx(nextIdx);
-            const nextStep = d.steps[nextIdx];
-            if (nextStep) {
-              const nw = parseFloat(nextStep.actual_weight || nextStep.target_weight || 50.0);
-              setLiveWeight(nw);
-              setManualWeight(nw.toFixed(3));
-              setTareWeight(0.000);
-              setIsTareActive(false);
+      let buffer = '';
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += value;
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop() || '';
+        for (const line of lines) {
+          const match = line.match(/[-+]?\d*\.?\d+/);
+          if (match && activeStep) {
+            const val = parseFloat(match[0]);
+            if (!isNaN(val)) {
+              setWeights(prev => ({ ...prev, [activeStep.id]: val }));
             }
           }
-        });
-    });
+        }
+      }
+    } catch (err) {
+      setScaleConnected(false);
+      setScaleStatus('');
+    }
   };
 
-  // Handle Deviation Submission
-  const handleReportDeviation = () => {
-    setDevModal(false);
-    notify(`Deviation Logged for Step #${activeStep.step_number}: ${devReason} (Routed to QA Supervisor)`);
+  const simulateScaleRead = (step) => {
+    if (!step) return;
+    const target = Number(step.target_weight || 0);
+    const jitter = (Math.random() * 0.002 - 0.001) * target; // +/- 0.1% realistic scale reading
+    const reading = Math.max(0, Math.round((target + jitter) * 1000) / 1000);
+    setWeights(prev => ({ ...prev, [step.id]: reading }));
+    notify(L(`قراءة الميزان: ${reading} kg — راجع الرقم واضغط تأكيد`, `Scale read: ${reading} kg — verify & confirm`));
   };
+
+  const handleSignStep = async (step) => {
+    setSigningId(step.id);
+    try {
+      const { ok, data: json, errorMsg } = await apiJson('/api/v1/dispensing/sign', {
+        method: 'POST',
+        body: JSON.stringify({
+          stepId: step.id,
+          actualWeight: Number(weights[step.id] ?? step.target_weight),
+          isManual: manualOverride,
+          manualReason: manualOverride ? manualReason : '',
+        }),
+      });
+      if (!ok) {
+        notify(errorMsg || L('فشل توقيع الخطوة', 'Failed to sign step'));
+        setSigningId(null);
+        return;
+      }
+      setManualOverride(false);
+      setManualReason('');
+      notify(json.qcSampleCreated
+        ? L(`اكتملت التشغيلة وتم إرسال عينة ${json.qcSampleCreated} للجودة!`, `Batch complete! QC Sample ${json.qcSampleCreated} created.`)
+        : L(`تم تأكيد وزن ${step.material_name} والانتقال للخطوة التالية`, `${step.material_name} confirmed — moving to next step`));
+      await loadBatch(data.batch.batchNumber);
+    } catch (e) {
+      notify(L('تعذر الاتصال بالسيرفر', 'Network error'));
+    }
+    setSigningId(null);
+  };
+
+  if (loading || !data?.batch) return <Loader text={L('جاري تحميل شاشة التصنيع...', 'Loading production floor...')}/>;
+
+  const batch = data.batch;
+  const steps = data.steps || [];
+  const allBatches = data.allBatches || [];
+  const savedFormulations = data.savedFormulations || [];
+  const completedBatches = data.completedBatches || [];
+  const totalFinishedStock = data.totalFinishedStock ?? 0;
+
+  const selectedFormulaObj = savedFormulations.find(f => f.code === selectedFormulaCode) || null;
+
+  const fetchLaunchPreview = async (fCode, customKg = null, customUnits = null) => {
+    if (!fCode) return;
+    const fObj = savedFormulations.find(f => f.code === fCode);
+    const baseSz = Number(fObj?.target_batch_size || 100);
+    const stdU = Number(fObj?.standard_units || 0);
+    const sz = customKg !== null ? Number(customKg) : baseSz;
+    setSelectedFormulaCode(fCode);
+    setLaunchTargetSize(String(sz));
+    if (customUnits !== null) {
+      setLaunchTargetUnits(customUnits);
+    } else if (stdU > 0 && baseSz > 0) {
+      setLaunchTargetUnits(String(Math.max(1, Math.round((sz / baseSz) * stdU))));
+    } else {
+      setLaunchTargetUnits('');
+    }
+    if (sz <= 0) return;
+    setLaunchLoading(true);
+    try {
+      const av = await fetch(`/api/v1/formulations/${encodeURIComponent(fCode)}/availability?target_size=${sz}`).then(r => r.json());
+      setLaunchAvail(av);
+    } catch (e) {}
+    setLaunchLoading(false);
+  };
+
+  const openLaunchModal = (preselectCode = null) => {
+    const firstApproved = savedFormulations.find(f => f.status === 'Approved') || savedFormulations[0];
+    const targetCode = preselectCode || selectedFormulaCode || firstApproved?.code || '';
+    setLaunchSearch('');
+    setShowLaunchModal(true);
+    if (targetCode) {
+      fetchLaunchPreview(targetCode);
+    }
+  };
+
+  const handleScaleLaunchByUnits = (unitsVal) => {
+    setLaunchTargetUnits(unitsVal);
+    if (!selectedFormulaObj) return;
+    const baseSz = Number(selectedFormulaObj.target_batch_size || 100);
+    const stdU = Number(selectedFormulaObj.standard_units || 0);
+    const u = Number(unitsVal);
+    if (stdU > 0 && u > 0) {
+      const scaledKg = Math.round(((u / stdU) * baseSz) * 1000) / 1000;
+      fetchLaunchPreview(selectedFormulaObj.code, scaledKg, String(unitsVal));
+    }
+  };
+
+  const handleConfirmLaunchBatch = async () => {
+    if (!selectedFormulaObj) return;
+    setLaunching(true);
+    try {
+      const { ok, data: json, errorMsg } = await apiJson(`/api/v1/formulations/${encodeURIComponent(selectedFormulaObj.code)}/create-batch`, {
+        method: 'POST',
+        body: JSON.stringify({
+          target_size: Number(launchTargetSize),
+          target_units: Number(launchTargetUnits) > 0 ? Number(launchTargetUnits) : null,
+          line_code: launchLineCode,
+        }),
+      });
+      if (!ok) {
+        notify(errorMsg || L('تعذر إطلاق التشغيلة — راجع توفر الخامات', 'Failed to launch batch — check stock'));
+        setLaunching(false);
+        return;
+      }
+      notify(L(`تم إطلاق التشغيلة ${json.batch_number} بنجاح! جاهزة للوزن الآن`, `Batch ${json.batch_number} launched & ready for weighing!`));
+      setShowLaunchModal(false);
+      setLaunching(false);
+      setTab('active');
+      setBatchNumber(json.batch_number);
+      await loadBatch(json.batch_number);
+    } catch (e) {
+      notify(L('تعذر الاتصال بالسيرفر', 'Network error'));
+      setLaunching(false);
+    }
+  };
+
+  const filteredCompleted = completedBatches.filter(c => {
+    const q = logSearch.toLowerCase();
+    const matchSearch = !q || `${c.batch_number} ${c.product_name} ${c.line_code}`.toLowerCase().includes(q);
+    if (!matchSearch) return false;
+    if (logFilter === 'today') return c.is_today;
+    if (logFilter === 'released') return c.status === 'Released';
+    if (logFilter === 'pending_qa') return c.status !== 'Released';
+    return true;
+  });
+  const logTotalPages = Math.max(1, Math.ceil(filteredCompleted.length / logPageSize));
+  const safeLogPage = Math.min(logPage, logTotalPages);
+  const pagedCompleted = filteredCompleted.slice((safeLogPage - 1) * logPageSize, safeLogPage * logPageSize);
+  const totalAddedFiltered = filteredCompleted.reduce((s, c) => s + Number(c.added_qty || 0), 0);
+
+  const batchKg = parseFloat(String(batch.targetSize || '0').replace(/[^0-9.]/g, '')) || steps.reduce((s, x) => s + Number(x.target_weight || 0), 0);
+  const expectedPacks = packWeightGrams > 0 ? Math.floor((batchKg * 1000) / Number(packWeightGrams)) : 0;
 
   return (
-    <div>
-      {/* Page Header */}
-      <div className="page-header">
+    <div className="page">
+      <div className="page-head">
         <div>
-          <div className="eyebrow">ELECTRONIC BATCH RECORD · WEIGHING STATION {batch.station}</div>
-          <h1>Batch Dispensing (Tablet Mode)</h1>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '4px' }}>
-            <select 
-              style={{ height: '30px', fontWeight: 'bold', fontSize: '12px', border: '1px solid #cbd5e1', borderRadius: '6px', padding: '0 8px' }}
-              value={currentBatchNumber}
-              onChange={e => setCurrentBatchNumber(e.target.value)}
+          <span className="eyebrow">{L('المرحلة ٤ من ٦', 'STAGE 4 OF 6')}</span>
+          <h1>{L('التصنيع والوزن الإلكتروني (eBMR)', 'Production & Weighing')}</h1>
+          <p>{L('نفّذ الخطوات بالترتيب: اسحب قراءة الميزان، قارنها بالمطلوب، وأكّد للانتقال للخطوة التالية.', 'Execute steps in order: read from scale, compare with target, confirm to advance.')}</p>
+        </div>
+        <div className="head-actions">
+          <button className={`btn-ghost ${tab === 'active' ? 'active' : ''}`} onClick={() => setTab('active')}>
+            {L('التشغيلات الجارية', 'Active Weighing')} ({allBatches.length})
+          </button>
+          <button className={`btn-ghost ${tab === 'completed' ? 'active' : ''}`} onClick={() => setTab('completed')}>
+            {L('سجل الإنتاج المكتمل', 'Completed Log')} ({completedBatches.length})
+          </button>
+          {tab === 'active' && (allBatches.length > 0 || savedFormulations.length > 0) && (
+            <select
+              value={batch.batchNumber}
+              onChange={e => {
+                const v = e.target.value;
+                if (v.startsWith('formula:')) {
+                  openLaunchModal(v.replace('formula:', ''));
+                } else {
+                  setBatchNumber(v);
+                }
+              }}
+              style={{ padding: '7px 12px', borderRadius: 8, border: '1px solid var(--border)', fontWeight: 600 }}
             >
-              {allBatches.map(b => (
-                <option key={b.batch_number} value={b.batch_number}>
-                  {b.batch_number} · {b.product_name} ({b.line_code}) — {b.status}
-                </option>
-              ))}
+              {allBatches.length > 0 && (
+                <optgroup label={L(`التشغيلات الجارية (${allBatches.length})`, `Active Batches (${allBatches.length})`)}>
+                  {allBatches.map(b => <option key={b.batch_number} value={b.batch_number}>{b.batch_number} — {b.product_name} ({b.progress}%)</option>)}
+                </optgroup>
+              )}
+              {savedFormulations.length > 0 && (
+                <optgroup label={L(`منتجات محفوظة جاهزة للتصنيع (${savedFormulations.length})`, `Saved Formulas — Launch New (${savedFormulations.length})`)}>
+                  {savedFormulations.map(f => (
+                    <option key={f.code} value={`formula:${f.code}`}>
+                      + {f.product_name} ({Number(f.target_batch_size)} kg{f.standard_units ? ` / ${f.standard_units} ${L('قطعة', 'pcs')}` : ''})
+                    </option>
+                  ))}
+                </optgroup>
+              )}
             </select>
-            <Status type="approved">{batch.scaleModel} {batch.scaleStatus}</Status>
-          </div>
-        </div>
-        <div className="header-actions">
-          <Button variant="secondary" icon="qr" onClick={onOpenScanner}>Scan Material QR</Button>
-        </div>
-      </div>
-
-      {/* Overall Batch Dispensing Progress */}
-      <div className="batch-progress-strip">
-        <div style={{ minWidth: '190px', fontSize: '11px', fontWeight: 600, color: '#334155' }}>
-          <span>Dispensing Sequence: </span>
-          <strong style={{ color: '#4f46e5' }}>{signedCount} of {steps.length} materials</strong>
-          <span style={{ color: '#64748b' }}> ({overallPercent}%)</span>
-        </div>
-        <div className="batch-progress-track">
-          <div className="batch-progress-fill" style={{ width: `${overallPercent}%` }}/>
-        </div>
-        <div style={{ fontSize: '11px', fontWeight: 700, color: overallPercent === 100 ? '#047857' : '#4f46e5' }}>
-          {overallPercent === 100 ? 'Batch Dispensed 100% ✓' : `${overallPercent}% Complete`}
-        </div>
-      </div>
-
-      {/* Main Dispensing Layout */}
-      <div className="dispense-layout">
-        
-        {/* Step list sidebar */}
-        <aside className="step-list">
-          <div style={{ padding: '12px', borderBottom: '1px solid #e2e8f0', background: '#f8fafc' }}>
-            <h3 style={{ fontSize: '11px', fontWeight: 700 }}>Dispensing Sequence ({steps.length} Steps)</h3>
-          </div>
-          {steps.map((st, i) => (
-            <button 
-              key={st.id} 
-              className={st.is_signed ? 'done' : i === activeStepIdx ? 'active' : ''}
-              onClick={() => handleSelectStep(i)}
-            >
-              <span>{st.is_signed ? '✓' : st.step_number}</span>
-              <div>
-                <strong>{st.material_name}</strong>
-                <small style={{ color: '#64748b' }}>{st.target_weight} kg (Phase {st.phase})</small>
-              </div>
+          )}
+          {tab === 'active' && (
+            <button className="btn-ghost" onClick={connectSerialScale}>
+              {scaleConnected ? `🟢 ${scaleStatus}` : `⚖ ${L('توصيل الميزان (USB)', 'Connect Scale')}`}
             </button>
-          ))}
-        </aside>
+          )}
+          <button className="btn-primary" onClick={() => openLaunchModal()}>+ {L('تصنيع منتج محفوظ', 'New Batch')}</button>
+        </div>
+      </div>
 
-        {/* Weigh Workspace */}
-        {activeStep && (
-          <div className="weigh-workspace">
-            {/* Material Header */}
-            <div className="material-head">
-              <div className="material-phase">{activeStep.phase}</div>
-              <div>
-                <span style={{ fontSize: '9px', fontWeight: 700, color: '#4f46e5' }}>MATERIAL {activeStep.step_number} OF {steps.length}</span>
-                <h2 style={{ fontSize: '18px' }}>{activeStep.material_name}</h2>
-                <p style={{ fontSize: '11px', color: '#64748b' }}>Item Code: {activeStep.item_code}</p>
-              </div>
-              <div style={{ marginLeft: 'auto' }}>
-                <Status type={activeStep.is_signed ? 'approved' : 'warning'}>
-                  {activeStep.is_signed ? 'Step Signed ✓' : 'Weighing Required'}
-                </Status>
+      <CycleBar currentPage="dispensing" navigate={navigate}/>
+
+      {tab === 'completed' ? (
+        <div className="card card-pad">
+          <div className="filter-toolbar">
+            <div className="filter-pills">
+              {[
+                ['today', L('النهارده', 'Today')],
+                ['all', L('الكل', 'All')],
+                ['released', L('مفرج عنه للمخزون', 'Released to Stock')],
+                ['pending_qa', L('بانتظار الجودة', 'Pending QA')],
+              ].map(([k, lbl]) => (
+                <button key={k} className={`btn-ghost ${logFilter === k ? 'active' : ''}`} onClick={() => setLogFilter(k)}>{lbl}</button>
+              ))}
+            </div>
+            <input
+              className="erp-input"
+              placeholder={L('بحث باسم المنتج أو التشغيلة أو الخط...', 'Search product, batch # or line...')}
+              value={logSearch}
+              onChange={e => setLogSearch(e.target.value)}
+              style={{ minWidth: 240 }}
+            />
+          </div>
+
+          <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', padding: '10px 14px', marginBottom: 12, background: 'var(--stone-50, #f8fafc)', borderRadius: 8, border: '1px solid var(--border)', fontSize: 12 }}>
+            <span>{L('عدد التشغيلات:', 'Batches:')} <strong>{filteredCompleted.length}</strong></span>
+            <span style={{ color: 'var(--indigo)' }}>{L('إجمالي المُصنّع (المُضاف):', 'Total Produced:')} <strong>{totalAddedFiltered.toLocaleString()} kg</strong></span>
+            <span style={{ color: 'var(--emerald-dark, #065f46)' }}>{L('توتال مخزون المنتج التام الكلي:', 'Total Finished Stock:')} <strong>{totalFinishedStock.toLocaleString()} kg</strong></span>
+          </div>
+
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>{L('التشغيلة', 'Batch #')}</th>
+                  <th>{L('المنتج', 'Product')}</th>
+                  <th>{L('الخط / التاريخ', 'Line / Date')}</th>
+                  <th>{L('الكمية المُصنّعة (المضافة)', 'Produced Qty')}</th>
+                  <th>{L('الرصيد الحالي للمنتج بالمخزن', 'Current Product Stock')}</th>
+                  <th>{L('الحالة', 'Status')}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {pagedCompleted.length === 0 ? (
+                  <tr><td colSpan="6" style={{ textAlign: 'center', color: 'var(--slate-400)', padding: 24 }}>{L('لا توجد تشغيلات مكتملة مطابقة', 'No matching completed batches')}</td></tr>
+                ) : pagedCompleted.map(c => (
+                  <tr key={c.batch_number}>
+                    <td><strong>{c.batch_number}</strong></td>
+                    <td><strong>{c.product_name}</strong></td>
+                    <td>{c.line_code} · <span style={{ color: 'var(--slate-500)' }}>{c.date}</span></td>
+                    <td><strong style={{ color: 'var(--indigo)' }}>+{Number(c.added_qty).toLocaleString()} kg</strong></td>
+                    <td><strong style={{ color: c.product_stock_qty > 0 ? 'var(--emerald-dark, #065f46)' : 'var(--slate-400)' }}>{Number(c.product_stock_qty).toLocaleString()} kg</strong></td>
+                    <td>
+                      <Status type={c.status === 'Released' ? 'approved' : 'warning'}>
+                        {c.status === 'Released' ? L('مفرج للمخزون ✓', 'Released ✓') : L('بانتظار الجودة', 'Pending QA')}
+                      </Status>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          {logTotalPages > 1 && (
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border)', fontSize: 12 }}>
+              <span style={{ color: 'var(--slate-500)' }}>{L(`صفحة ${safeLogPage} من ${logTotalPages}`, `Page ${safeLogPage} of ${logTotalPages}`)}</span>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button className="btn-ghost" disabled={safeLogPage <= 1} onClick={() => setLogPage(p => Math.max(1, p - 1))}>{L('← السابق', '← Prev')}</button>
+                <button className="btn-ghost" disabled={safeLogPage >= logTotalPages} onClick={() => setLogPage(p => Math.min(logTotalPages, p + 1))}>{L('التالي →', 'Next →')}</button>
               </div>
             </div>
+          )}
+        </div>
+      ) : (
+        <>
 
-            {/* Raw Material Lot Verification */}
-            <div className="scan-panel">
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
-                <label style={{ fontSize: '10px', fontWeight: 700, color: '#475569' }}>Allocated Approved Raw Material Lot & Physical Drum Verification</label>
-                <span style={{ fontSize: '9px', color: '#64748b' }}>ISO 22716 Line Clearance Rule</span>
+      {/* Clean Batch Progress Summary */}
+      <div className="card" style={{ padding: '14px 18px', marginBottom: 16, display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 14 }}>
+        <div>
+          <div style={{ fontSize: 12, color: 'var(--slate-500)' }}>
+            {batch.batchNumber} · {batch.line} · {batch.targetSize}
+            {batch.targetUnits ? ` · ${Number(batch.targetUnits).toLocaleString()} ${L('قطعة', 'pcs')}` : ''}
+          </div>
+          <div style={{ fontSize: 16, fontWeight: 800, color: 'var(--navy-900)' }}>{batch.productName}</div>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 260 }}>
+          <div style={{ flex: 1, height: 10, background: 'var(--slate-100)', borderRadius: 6, overflow: 'hidden' }}>
+            <div style={{ width: `${batch.progress}%`, height: '100%', background: batch.progress >= 100 ? 'var(--green)' : 'var(--indigo)', transition: 'width .3s' }}/>
+          </div>
+          <strong style={{ fontSize: 15, color: batch.progress >= 100 ? 'var(--green-dark)' : 'var(--indigo)' }}>{batch.progress}%</strong>
+          <Status type={batch.progress >= 100 ? 'approved' : 'info'}>{batch.status}</Status>
+        </div>
+      </div>
+
+      {/* Active Step Guided Scale Wizard */}
+      {activeStep && (() => {
+        const target = Number(activeStep.target_weight || 0);
+        const actual = Number(weights[activeStep.id] ?? target);
+        const tol = Number(activeStep.tolerance_percent || 0.5);
+        const diffPct = target > 0 ? (Math.abs(actual - target) / target) * 100 : 0;
+        const inTolerance = diffPct <= tol;
+
+        return (
+          <div className="card" style={{ padding: 18, marginBottom: 16, border: '2px solid var(--indigo)', background: 'var(--stone-50, #f8fafc)' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 12 }}>
+              <div>
+                <span className="badge" style={{ marginBottom: 4 }}>{L(`الخطوة الحالية ${activeStep.step_number} من ${steps.length}`, `Active Step ${activeStep.step_number} of ${steps.length}`)} · {activeStep.phase}</span>
+                <h3 style={{ margin: '4px 0 0', fontSize: 17 }}>{activeStep.material_name}</h3>
+                <div style={{ fontSize: 12, color: 'var(--slate-500)', marginTop: 2 }}>
+                  {L('اللوط المسحوب (FEFO):', 'Assigned Lot:')} <code>{activeStep.scanned_lot_number || L('غير محدد', 'Unassigned')}</code>
+                </div>
               </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <Icon name="scan" size={20}/>
-                <input value={activeStep.scanned_lot_number || 'NO LOT ASSIGNED'} readOnly style={{ fontWeight: 'bold' }}/>
-                <Status type="approved">✓ Physical Drum Lot Verified</Status>
-                <button 
-                  type="button" 
-                  onClick={onOpenScanner}
-                  style={{ padding: '6px 12px', fontSize: '10px', fontWeight: 700, color: '#4f46e5', background: '#eef2ff', border: '1px solid #c7d2fe', borderRadius: '6px', cursor: 'pointer', whiteSpace: 'nowrap' }}
-                  title="Scan physical raw material drum QR barcode"
-                >
-                  📷 Scan Drum QR Tag
+              <button className="btn-ghost" onClick={() => simulateScaleRead(activeStep)}>
+                ⚖ {L('قراءة من الميزان (محاكاة)', 'Read from Scale (Sim)')}
+              </button>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(145px, 1fr))', gap: 12, alignItems: 'center', padding: 12, background: '#fff', borderRadius: 10, border: '1px solid var(--border)' }}>
+              <div>
+                <div style={{ fontSize: 11, color: 'var(--slate-500)' }}>{L('الوزن المطلوب', 'Target Weight')}</div>
+                <strong style={{ fontSize: 18 }}>{target} kg</strong>
+              </div>
+              <div>
+                <div style={{ fontSize: 11, color: 'var(--slate-500)' }}>{L('قراءة الميزان / الوزن الفعلي (kg)', 'Scale Reading / Actual (kg)')}</div>
+                <input
+                  type="number"
+                  step="0.001"
+                  value={weights[activeStep.id] ?? target}
+                  onChange={e => setWeights({ ...weights, [activeStep.id]: e.target.value })}
+                  style={{ width: '100%', maxWidth: 160, padding: '6px 10px', fontSize: 16, fontWeight: 700, border: '1px solid var(--border)', borderRadius: 8 }}
+                />
+              </div>
+              <div>
+                <div style={{ fontSize: 11, color: 'var(--slate-500)', marginBottom: 4 }}>{L(`المقارنة (تسامح ±${tol}%)`, `Comparison (±${tol}%)`)}</div>
+                <Status type={inTolerance ? 'approved' : 'danger'}>
+                  {inTolerance
+                    ? L(`مطابق ✓ (فرق ${diffPct.toFixed(2)}%)`, `In Spec ✓ (${diffPct.toFixed(2)}%)`)
+                    : L(`خارج التسامح ⚠ (فرق ${diffPct.toFixed(2)}%)`, `Out of Tol ⚠ (${diffPct.toFixed(2)}%)`)}
+                </Status>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                <button className="btn-primary" disabled={signingId === activeStep.id || (!inTolerance && !manualOverride)} onClick={() => handleSignStep(activeStep)} style={{ width: '100%', padding: '10px 16px' }}>
+                  {signingId === activeStep.id ? L('جاري الحفظ...', 'Saving...') : L('تأكيد الوزن والخطوة التالية ←', 'Confirm & Next Step →')}
                 </button>
               </div>
             </div>
-
-            {/* Weight Input Mode Selector & Tare Controls */}
-            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', background: '#f8fafc', padding: '10px 14px', borderRadius: '8px', border: '1px solid #e2e8f0', gap: '8px' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <span style={{ fontSize: '11px', fontWeight: 700, color: '#475569' }}>Reading Mode:</span>
-                <div className="mode-switch-group">
-                  <button 
-                    type="button"
-                    className={`mode-switch-btn ${!isManualMode ? 'active' : ''}`}
-                    onClick={() => setIsManualMode(false)}
-                  >
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-                      <span style={{ width: '7px', height: '7px', borderRadius: '50%', background: '#10b981' }}/>
-                      Scale Hardware (Auto Stream)
-                    </span>
-                  </button>
-                  <button 
-                    type="button"
-                    className={`mode-switch-btn ${isManualMode ? 'active' : ''}`}
-                    onClick={() => {
-                      setIsManualMode(true);
-                      if (!manualWeight) setManualWeight(effectiveWeight.toFixed(3));
-                    }}
-                  >
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-                      ✏️ Manual Override (تعديل يدوي)
-                    </span>
-                  </button>
-                </div>
-              </div>
-
-              {/* Tare controls */}
-              {!isManualMode && (
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <span style={{ fontSize: '10px', color: '#64748b' }}>
-                    Tare: <strong>{tareWeight.toFixed(3)} kg</strong>
-                  </span>
-                  <button 
-                    type="button" 
-                    onClick={handleTare}
-                    style={{ padding: '3px 8px', fontSize: '10px', fontWeight: 600, border: '1px solid #cbd5e1', borderRadius: '4px', background: 'white' }}
-                    title="Deduct container weight"
-                  >
-                    Tare / Zero (تصفير الوعاء)
-                  </button>
-                  {isTareActive && (
-                    <button 
-                      type="button" 
-                      onClick={handleResetTare}
-                      style={{ padding: '3px 6px', fontSize: '10px', color: '#be123c', border: '1px solid #fecdd3', borderRadius: '4px', background: '#fff1f2' }}
-                    >
-                      Clear Tare
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
-
-            {/* Manual Override Input Box (When Mode is Active) */}
-            {isManualMode && (
-              <div style={{ background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '8px', padding: '12px 14px' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '8px' }}>
-                  <Icon name="alert" size={16} />
-                  <strong style={{ fontSize: '12px', color: '#92400e' }}>Manual Weight Override Active (إدخال وتعديل يدوي)</strong>
-                  <span style={{ fontSize: '10px', color: '#b45309', marginLeft: 'auto' }}>GMP 21 CFR Part 11 Audit Trail Enabled</span>
-                </div>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 2fr', gap: '12px' }}>
-                  <div>
-                    <label style={{ display: 'block', fontSize: '10px', fontWeight: 700, color: '#78350f', marginBottom: '4px' }}>
-                      Actual Physical Weight (kg) *
-                    </label>
-                    <input 
-                      type="number" 
-                      step="0.001"
-                      style={{ width: '100%', height: '36px', fontSize: '16px', fontWeight: 'bold', padding: '0 10px', border: '2px solid #f59e0b', borderRadius: '6px', background: 'white', color: '#78350f' }}
-                      value={manualWeight}
-                      onChange={e => setManualWeight(e.target.value)}
-                      placeholder="Enter verified weight"
-                    />
-                  </div>
-                  <div>
-                    <label style={{ display: 'block', fontSize: '10px', fontWeight: 700, color: '#78350f', marginBottom: '4px' }}>
-                      Override Justification / سبب التعديل اليدوي *
-                    </label>
-                    <select 
-                      style={{ width: '100%', height: '36px', fontSize: '11px', fontWeight: 600, padding: '0 8px', border: '1px solid #d97706', borderRadius: '6px', background: 'white' }}
-                      value={manualReason}
-                      onChange={e => setManualReason(e.target.value)}
-                    >
-                      <option value="Physical scale display reading verified manually (discrepancy override)">
-                        Physical scale display reading verified manually (قراءة الميزان الفيزيائي صحيحة ويوجد تأخر بالسيستم)
-                      </option>
-                      <option value="Mettler Toledo RS232 / TCP sync latency override">
-                        Scale interface communication latency override (تأخر في إشارة شبكة الميزان)
-                      </option>
-                      <option value="Certified secondary external floor scale used">
-                        Secondary certified floor scale used for high-volume liquid (تم استخدام ميزان أرضي معتمد للمياه)
-                      </option>
-                      <option value="Approved deviation dispensation from Production Lead">
-                        Approved deviation from Production Chemist (موافقة معتمدة من الكيميائي المسؤول)
-                      </option>
-                    </select>
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* Target vs Actual Weight Grid */}
-            <div className="weight-grid">
-              <div>
-                <span style={{ fontSize: '10px', color: '#64748b' }}>Target Recipe Weight</span>
-                <strong>{targetWeight.toFixed(3)} <small style={{ fontSize: '14px' }}>kg</small></strong>
-                <p style={{ fontSize: '9px', color: '#64748b' }}>
-                  Tolerance: ±{tolPercent.toFixed(2)}% ({minAllowed.toFixed(3)} – {maxAllowed.toFixed(3)} kg)
-                </p>
-              </div>
-              <div style={{
-                background: isInTolerance ? '#ecfdf5' : isUnder ? '#fffbeb' : isOver ? '#fff1f2' : '#f8fafc',
-                borderColor: isInTolerance ? '#a7f3d0' : isUnder ? '#fde68a' : isOver ? '#fecdd3' : '#e2e8f0',
-                borderWidth: '1px',
-                borderStyle: 'solid',
-                borderRadius: '8px',
-                padding: '16px',
-                textAlign: 'center',
-                position: 'relative',
-              }}>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}>
-                  <span style={{ fontSize: '10px', fontWeight: 700, color: isInTolerance ? '#047857' : isUnder ? '#b45309' : isOver ? '#be123c' : '#64748b' }}>
-                    {isManualMode ? 'Manual Input Weight' : 'Live Net Weight (STABLE)'}
-                  </span>
-                  {isManualMode && <span style={{ fontSize: '9px', background: '#fef3c7', color: '#b45309', padding: '1px 5px', borderRadius: '4px', fontWeight: 'bold' }}>MANUAL</span>}
-                </div>
-                <strong style={{ color: isInTolerance ? '#065f46' : isUnder ? '#b45309' : isOver ? '#9f1239' : '#0f172a' }}>
-                  {effectiveWeight.toFixed(3)} <small style={{ fontSize: '14px' }}>kg</small>
-                </strong>
-                <div style={{ fontSize: '10px', fontWeight: 700, color: isInTolerance ? '#047857' : isUnder ? '#b45309' : isOver ? '#be123c' : '#64748b' }}>
-                  <Status type={statusBadge.type}>{statusBadge.text}</Status>
-                </div>
-              </div>
-            </div>
-
-            {/* Tolerance Visual Traffic-Light Gauge */}
-            <div className="gauge-card">
-              <div className="gauge-header">
-                <span style={{ color: '#475569' }}>Tolerance Visual Gauge (مؤشر الملء والوزن الدوائي)</span>
-                <span style={{ color: gaugeColor, fontWeight: 700 }}>
-                  {effectiveWeight.toFixed(3)} / {targetWeight.toFixed(3)} kg ({targetWeight > 0 ? Math.round((effectiveWeight / targetWeight) * 100) : 0}%)
-                </span>
-              </div>
-              <div className="gauge-track">
-                <div className="gauge-fill" style={{ width: `${gaugePercent}%`, backgroundColor: gaugeColor }}/>
-              </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '9px', color: '#64748b', marginTop: '4px' }}>
-                <span>0.000 kg</span>
-                <span style={{ color: '#047857', fontWeight: 'bold' }}>Target Zone: {minAllowed.toFixed(3)} – {maxAllowed.toFixed(3)} kg (±{tolPercent}%)</span>
-                <span>{targetWeight.toFixed(3)} kg</span>
-              </div>
-            </div>
-
-            {/* Footer Action Buttons */}
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', borderTop: '1px solid #e2e8f0', paddingTop: '16px' }}>
-              <div>
-                {!isInTolerance && (
-                  <button 
-                    type="button" 
-                    onClick={() => setDevModal(true)}
-                    style={{ height: '38px', padding: '0 14px', fontSize: '12px', fontWeight: 600, color: '#be123c', border: '1px solid #fecdd3', borderRadius: '6px', background: '#fff1f2', cursor: 'pointer' }}
-                  >
-                    ⚠️ Report Deviation (إبلاغ عن حيود)
-                  </button>
+            {!inTolerance && (
+              <div style={{ marginTop: 10, padding: '10px 12px', borderRadius: 8, background: 'var(--amber-light)', border: '1px solid #f7dfb4', display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', fontSize: 12 }}>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 700, color: 'var(--amber-dark)', cursor: 'pointer' }}>
+                  <input type="checkbox" checked={manualOverride} onChange={e => setManualOverride(e.target.checked)}/>
+                  {L('تجاوز يدوي مصرح به (خارج التسامح)', 'Authorized Manual Override (Out of Tolerance)')}
+                </label>
+                {manualOverride && (
+                  <input
+                    className="erp-input"
+                    placeholder={L('اكتب سبب التجاوز الإلزامي (21 CFR Part 11)...', 'Mandatory deviation reason...')}
+                    value={manualReason}
+                    onChange={e => setManualReason(e.target.value)}
+                    style={{ flex: 1, minWidth: 220 }}
+                  />
                 )}
               </div>
-              
-              <Button 
-                variant={isInTolerance || isManualMode ? "primary" : "secondary"}
-                icon="check" 
-                style={{ height: '42px', padding: '0 24px', fontSize: '13px' }}
-                onClick={handleSign}
-              >
-                {activeStep.is_signed 
-                  ? 'Re-confirm & Update Weight' 
-                  : (isManualMode ? 'Confirm & Sign (Manual Override)' : 'Confirm & Sign Dispense Step')}
-              </Button>
-            </div>
+            )}
           </div>
-        )}
+        );
+      })()}
 
-        {/* Station Telemetry & Simulator Controls */}
-        <aside>
-          <div className="section-card" style={{ padding: '16px' }}>
-            <h3 style={{ fontSize: '12px', fontWeight: 700, marginBottom: '8px' }}>Station WS-02 Telemetry</h3>
-            <div style={{ background: '#0f172a', color: '#34d399', padding: '14px', borderRadius: '6px', textAlign: 'center', fontFamily: 'monospace', marginBottom: '12px' }}>
-              <div style={{ fontSize: '24px', fontWeight: 'bold' }}>{grossScaleWeight.toFixed(3)} kg</div>
-              <small style={{ color: '#94a3b8' }}>METTLER TOLEDO ICS685 · CALIBRATED</small>
-              <div style={{ fontSize: '9px', color: '#6ee7b7', marginTop: '6px' }}>
-                Gross: {grossScaleWeight.toFixed(3)} | Tare: {tareWeight.toFixed(3)} | Net: {netScaleWeight.toFixed(3)} kg
-              </div>
-            </div>
-            <div style={{ fontSize: '10px', color: '#64748b', display: 'flex', flexDirection: 'column', gap: '5px' }}>
-              <div>Operator: <strong>Giulia Romano (Dispense Lead)</strong></div>
-              <div>Batch Target: <strong>{batch.targetSize}</strong></div>
-              <div>Line: <strong>{batch.line}</strong></div>
-              <div>Active Mode: <strong style={{ color: isManualMode ? '#d97706' : '#059669' }}>{isManualMode ? 'Manual Override (يدوي)' : 'Live Scale Stream (آلي)'}</strong></div>
-              <div>Scale Sync: <strong style={{ color: '#059669' }}>Connected & Stable ✓</strong></div>
-            </div>
-
-            {/* Dev & Testing Simulator Toolbar */}
-            <div style={{ marginTop: '16px', borderTop: '1px solid #e2e8f0', paddingTop: '12px' }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
-                <span style={{ fontSize: '10px', fontWeight: 700, color: '#475569' }}>🛠️ Scale Simulator (محاكي الميزان)</span>
-                <span style={{ fontSize: '9px', color: '#6366f1' }}>Quick Test</span>
-              </div>
-              <div className="sim-bar">
-                <button type="button" className="sim-btn" onClick={setSimTarget} title="Set weight to exact recipe target">🎯 Exact Target</button>
-                <button type="button" className="sim-btn" onClick={setSimUnder} title="Set -5% under target">🔻 -5% Under</button>
-                <button type="button" className="sim-btn" onClick={setSimOver} title="Set +3% over target">🔺 +3% Over</button>
-                <button type="button" className="sim-btn" onClick={setSimZero} title="Clear to zero">⭕ Zero</button>
-                <button type="button" className="sim-btn" onClick={() => adjustSimWeight(0.050)} title="Add 50 grams">+50g</button>
-                <button type="button" className="sim-btn" onClick={() => adjustSimWeight(-0.050)} title="Deduct 50 grams">-50g</button>
-              </div>
-            </div>
+      {/* Completion + Packaging Unit Yield Card */}
+      {batch.progress >= 100 && (
+        <div className="card" style={{ padding: 18, marginBottom: 16, background: '#ecfdf5', border: '1px solid #6ee7b7' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12, marginBottom: 12 }}>
+            <strong style={{ color: '#065f46', fontSize: 15 }}>✓ {L('تم تصنيع التشغيلة بالكامل وإرسال العينة لمعمل الجودة!', 'Batch 100% dispensed and QC Sample sent to Quality!')}</strong>
+            <button className="btn-primary" onClick={() => navigate('quality')}>{L('المرحلة ٥: الجودة والإفراج ←', 'Stage 5: Quality & Release →')}</button>
           </div>
-        </aside>
-      </div>
-
-      {/* Deviation Modal */}
-      {devModal && (
-        <div className="modal-overlay">
-          <div className="modal" style={{ maxWidth: '440px' }}>
-            <div className="modal-header">
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <Icon name="alert" size={18}/>
-                <h2>Report Weighing Deviation (تسجيل حيود وزن)</h2>
-              </div>
-              <button className="icon-button" onClick={() => setDevModal(false)}><Icon name="close" size={16}/></button>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 10, padding: 12, background: '#fff', borderRadius: 8, border: '1px solid #a7f3d0', fontSize: 12 }}>
+            <div>
+              <span style={{ color: 'var(--slate-500)' }}>{L('إجمالي الخلطة المُصنّعة:', 'Total Batch Weight:')}</span>
+              <div style={{ fontSize: 16, fontWeight: 800 }}>{batchKg.toLocaleString()} kg</div>
             </div>
-            <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-              <p style={{ fontSize: '11px', color: '#475569' }}>
-                Step #{activeStep.step_number} ({activeStep.material_name}) weight is <strong>{effectiveWeight.toFixed(3)} kg</strong> against target <strong>{targetWeight.toFixed(3)} kg</strong>.
-              </p>
-              <div>
-                <label style={{ display: 'block', fontSize: '10px', fontWeight: 700, color: '#334155', marginBottom: '4px' }}>
-                  Deviation Reason / سبب الحيود
-                </label>
-                <select 
-                  style={{ width: '100%', height: '36px', fontSize: '11px', border: '1px solid #cbd5e1', borderRadius: '6px', padding: '0 8px' }}
-                  value={devReason}
-                  onChange={e => setDevReason(e.target.value)}
-                >
-                  <option value="Weight exceeds approved recipe tolerance range">Weight exceeds approved recipe tolerance range (تجاوز نسبة السماحية المعتمدة)</option>
-                  <option value="Raw material physical spill during dispensing">Raw material physical spill during dispensing (انسكاب أثناء الصب)</option>
-                  <option value="Incomplete lot container balance">Incomplete lot container balance (انتهاء رصيد البرميل قبل إكمال الوزن)</option>
-                  <option value="Scale reading fluctuation / unstable environmental air draft">Scale reading fluctuation / draft (تذبذب القراءة بسبب تيار هوائي)</option>
-                </select>
-              </div>
+            <label>
+              {L('وزن العبوة الواحدة (جم):', 'Unit Pack Weight (g):')}
+              <input type="number" min="1" value={packWeightGrams} onChange={e => setPackWeightGrams(e.target.value)} style={{ width: '100%', marginTop: 4, padding: '4px 8px', borderRadius: 6, border: '1px solid var(--border)' }}/>
+            </label>
+            <div>
+              <span style={{ color: 'var(--slate-500)' }}>{L('العدد المتوقع بعد التغليف:', 'Expected Packed Units:')}</span>
+              <div style={{ fontSize: 16, fontWeight: 800, color: '#065f46' }}>{expectedPacks.toLocaleString()} {L('عبوة', 'pcs')}</div>
             </div>
-            <div className="modal-footer" style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
-              <Button variant="secondary" onClick={() => setDevModal(false)}>Cancel</Button>
-              <Button variant="danger" onClick={handleReportDeviation}>Submit Deviation to QA</Button>
-            </div>
+            <label>
+              {L('العدد الفعلي المعبأ (اختياري):', 'Actual Packed Units:')}
+              <input type="number" placeholder={String(expectedPacks)} value={actualPackedUnits} onChange={e => setActualPackedUnits(e.target.value)} style={{ width: '100%', marginTop: 4, padding: '4px 8px', borderRadius: 6, border: '1px solid var(--border)' }}/>
+            </label>
           </div>
         </div>
       )}
+
+      {/* Full Dispensing Steps Overview Table */}
+      <div className="card" style={{ padding: 18 }}>
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>{L('المرحلة', 'Phase')}</th>
+                <th>{L('المادة الخام', 'Material')}</th>
+                <th>{L('اللوط المسحوب', 'FEFO Lot')}</th>
+                <th>{L('المطلوب', 'Target')}</th>
+                <th>{L('الوزن الفعلي', 'Actual Weight')}</th>
+                <th>{L('الحالة / الإجراء', 'Action')}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {steps.map(s => (
+                <tr key={s.id} style={{ background: s.is_signed ? '#f8fafc' : (activeStep && activeStep.id === s.id ? '#eef2ff' : 'transparent') }}>
+                  <td><strong>{s.step_number}</strong></td>
+                  <td>{s.phase}</td>
+                  <td><strong>{s.material_name}</strong></td>
+                  <td><code>{s.scanned_lot_number || L('غير محدد', 'Unassigned')}</code></td>
+                  <td>{s.target_weight} kg</td>
+                  <td>
+                    {s.is_signed ? (
+                      <strong>{s.actual_weight} kg</strong>
+                    ) : (
+                      <input
+                        type="number"
+                        step="0.001"
+                        value={weights[s.id] ?? s.target_weight}
+                        onChange={e => setWeights({ ...weights, [s.id]: e.target.value })}
+                        style={{ width: 95, padding: '5px 8px', border: '1px solid var(--border)', borderRadius: 6 }}
+                      />
+                    )}
+                  </td>
+                  <td>
+                    {s.is_signed ? (
+                      <Status type="approved">{L('تم التوقيع ✓', 'Signed ✓')}</Status>
+                    ) : (
+                      <button className="btn-primary" disabled={signingId === s.id} onClick={() => handleSignStep(s)}>
+                        {signingId === s.id ? L('جاري الخصم...', 'Saving...') : L('تأكيد الوزن', 'Confirm')}
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+        </>
+      )}
+
+      {/* Launch Saved Product Batch Modal (Direct Selection + Multiplier & Piece Scaling) */}
+      {showLaunchModal && (() => {
+        const q = launchSearch.trim().toLowerCase();
+        const filteredSaved = savedFormulations.filter(f => !q || `${f.product_name} ${f.code} ${f.category}`.toLowerCase().includes(q));
+        const baseSz = Number(selectedFormulaObj?.target_batch_size || 100);
+        const stdUnits = Number(selectedFormulaObj?.standard_units || 0);
+        const mult = baseSz > 0 ? Math.round((Number(launchTargetSize || 0) / baseSz) * 100) / 100 : 1;
+        const mats = launchAvail?.materials || [];
+        const canProduce = launchAvail?.can_produce;
+        return (
+          <div className="modal-backdrop" onClick={() => setShowLaunchModal(false)}>
+            <div className="modal" onClick={e => e.stopPropagation()} style={{ maxWidth: 820 }}>
+              <div className="modal-head">
+                <div>
+                  <h3>{L('بدء تصنيع منتج محفوظ ومضاعفة الكمية', 'Launch Saved Product Batch & Scale')}</h3>
+                  <div style={{ fontSize: 11.5, color: 'var(--stone-500)', marginTop: 2 }}>
+                    {L(`اختر أي منتج محفوظ (${savedFormulations.length}) واضبط المضاعف أو عدد القطع المطلوب`, `Select any saved formula (${savedFormulations.length}) and scale by factor, pieces, or kg`)}
+                  </div>
+                </div>
+                <button type="button" onClick={() => setShowLaunchModal(false)}>✕</button>
+              </div>
+              <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                <div className="form-row-2">
+                  <label>{L('بحث في المنتجات المحفوظة', 'Search Saved Products')}
+                    <input
+                      placeholder={L('اكتب اسم المنتج أو الكود...', 'Search product name or code...')}
+                      value={launchSearch}
+                      onChange={e => setLaunchSearch(e.target.value)}
+                    />
+                  </label>
+                  <label>{L('اختر المنتج المراد تصنيعه', 'Select Product Formula')}
+                    <select
+                      value={selectedFormulaCode}
+                      onChange={e => fetchLaunchPreview(e.target.value)}
+                    >
+                      {filteredSaved.length === 0 && <option value="">{L('لا توجد منتجات مطابقة', 'No matching products')}</option>}
+                      {filteredSaved.map(f => (
+                        <option key={f.code} value={f.code}>
+                          {f.product_name} ({f.code}) — {Number(f.target_batch_size)} kg{f.standard_units ? ` / ${f.standard_units} ${L('قطعة', 'pcs')}` : ''} [{f.status}]
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+
+                {selectedFormulaObj && (
+                  <>
+                    <div style={{ padding: '12px 14px', background: 'var(--stone-50)', borderRadius: 10, border: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 10 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--stone-600)' }}>{L('المضاعفة السريعة:', 'Quick Scale:')}</span>
+                          {[
+                            [0.5, L('×0.5 نصف', '×0.5')],
+                            [1, L('×1 قياسي', '×1 Std')],
+                            [2, L('×2 الضعف', '×2 Double')],
+                            [3, L('×3', '×3')],
+                            [5, L('×5', '×5')],
+                          ].map(([m, lbl]) => (
+                            <button
+                              key={m}
+                              type="button"
+                              className={`btn-ghost ${Math.abs(mult - m) < 0.01 ? 'active' : ''}`}
+                              style={{ padding: '4px 10px', height: 28, fontSize: 11.5 }}
+                              onClick={() => fetchLaunchPreview(selectedFormulaObj.code, Math.round(baseSz * m * 1000) / 1000)}
+                            >
+                              {lbl}
+                            </button>
+                          ))}
+                          <span className="badge">×{mult}</span>
+                        </div>
+                        <span style={{ fontSize: 11.5, color: 'var(--stone-500)' }}>
+                          {L(`القياسي: ${baseSz} كجم`, `Base: ${baseSz} kg`)}
+                          {stdUnits > 0 ? ` · ${stdUnits} ${L('قطعة', 'pcs')}` : ''}
+                        </span>
+                      </div>
+
+                      <div className="form-row-3-eq">
+                        {stdUnits > 0 ? (
+                          <label>{L('عدد القطع المطلوب (قطعة)', 'Desired Order Qty (pcs)')}
+                            <input
+                              type="number"
+                              min="1"
+                              value={launchTargetUnits}
+                              onChange={e => handleScaleLaunchByUnits(e.target.value)}
+                            />
+                          </label>
+                        ) : (
+                          <label>{L('معامل الضرب (×)', 'Custom Multiplier (×)')}
+                            <input
+                              type="number"
+                              min="0.1"
+                              step="0.1"
+                              value={mult}
+                              onChange={e => {
+                                const m = Number(e.target.value);
+                                if (m > 0) fetchLaunchPreview(selectedFormulaObj.code, Math.round(baseSz * m * 1000) / 1000);
+                              }}
+                            />
+                          </label>
+                        )}
+                        <label>{L('إجمالي وزن الخلطة (كجم)', 'Total Batch Weight (kg)')}
+                          <input
+                            type="number"
+                            min="0.1"
+                            step="0.1"
+                            value={launchTargetSize}
+                            onChange={e => fetchLaunchPreview(selectedFormulaObj.code, e.target.value)}
+                          />
+                        </label>
+                        <label>{L('خط الإنتاج', 'Production Line')}
+                          <select value={launchLineCode} onChange={e => setLaunchLineCode(e.target.value)}>
+                            <option value="L01">{L('خط إنتاج ١ (L01)', 'Line 1 (L01)')}</option>
+                            <option value="L02">{L('خط إنتاج ٢ (L02)', 'Line 2 (L02)')}</option>
+                            <option value="L03">{L('خط إنتاج ٣ (L03)', 'Line 3 (L03)')}</option>
+                          </select>
+                        </label>
+                      </div>
+                    </div>
+
+                    {selectedFormulaObj.status !== 'Approved' && (
+                      <div className="shortage-banner" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+                        <span>{L(`التركيبة حالتها (${selectedFormulaObj.status}) وتحتاج اعتماد QA قبل بدء التصنيع.`, `Formula is (${selectedFormulaObj.status}) and requires QA approval first.`)}</span>
+                        <button
+                          type="button"
+                          className="btn-primary"
+                          onClick={async () => {
+                            const { ok, errorMsg } = await apiJson(`/api/v1/formulations/${encodeURIComponent(selectedFormulaObj.code)}/approve`, { method: 'POST' });
+                            if (!ok) { notify(errorMsg || L('تعذر الاعتماد', 'Approval failed')); return; }
+                            notify(L('تم اعتماد التركيبة بنجاح ✓', 'Formula approved ✓'));
+                            await loadBatch(batch.batchNumber);
+                            fetchLaunchPreview(selectedFormulaObj.code, launchTargetSize);
+                          }}
+                        >
+                          ✓ {L('اعتماد الآن للتصنيع', 'Approve Now')}
+                        </button>
+                      </div>
+                    )}
+
+                    {launchLoading ? (
+                      <Loader text={L('جاري حساب المقادير وفحص المخزن...', 'Calculating scaled quantities & stock...')}/>
+                    ) : (
+                      <>
+                        <div className="table-wrap modal-table-desktop">
+                          <table>
+                            <thead>
+                              <tr>
+                                <th>#</th>
+                                <th>{L('المادة الخام', 'Material')}</th>
+                                <th>%</th>
+                                <th>{L('القياسي', 'Std Qty')}</th>
+                                <th>{L('المطلوب الآن', 'Scaled Qty')}</th>
+                                <th>{L('المتاح بالمخزن', 'Available')}</th>
+                                <th>{L('الحالة', 'Status')}</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {mats.length === 0 ? (
+                                <tr><td colSpan="7" style={{ textAlign: 'center', color: 'var(--stone-500)', padding: 16 }}>{L('لا توجد مكونات مسجلة لهذه التركيبة بعد', 'No ingredients defined for this formula yet')}</td></tr>
+                              ) : mats.map(m => (
+                                <tr key={m.item_code} style={{ background: m.is_available ? 'transparent' : 'var(--rose-light)' }}>
+                                  <td><strong>{m.step}</strong></td>
+                                  <td><strong>{m.item_name}</strong></td>
+                                  <td>{m.percentage}%</td>
+                                  <td style={{ color: 'var(--stone-500)' }}>{m.base_qty ?? m.required_qty} {m.unit}</td>
+                                  <td><strong style={{ color: 'var(--indigo)' }}>{m.required_qty} {m.unit}</strong></td>
+                                  <td>{m.net_available} {m.unit}</td>
+                                  <td>
+                                    {m.is_available
+                                      ? <Status type="approved">{L('متوفر ✓', 'OK ✓')}</Status>
+                                      : <Status type="danger">{L(`ناقص ${m.shortage_qty} ${m.unit}`, `Short ${m.shortage_qty}`)}</Status>}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+
+                        <div className="modal-cards-mobile">
+                          {mats.map(m => (
+                            <div key={`lm-${m.item_code}`} className={`m-data-card ${m.is_available ? '' : 'danger'}`}>
+                              <div className="m-data-head">
+                                <div>
+                                  <div className="m-data-title">#{m.step} · {m.item_name}</div>
+                                  <div className="m-data-sub">{m.percentage}% · {L('القياسي:', 'Std:')} {m.base_qty ?? m.required_qty} {m.unit}</div>
+                                </div>
+                                {m.is_available
+                                  ? <Status type="approved">{L('متوفر ✓', 'OK ✓')}</Status>
+                                  : <Status type="danger">{L(`ناقص ${m.shortage_qty}`, `Short ${m.shortage_qty}`)}</Status>}
+                              </div>
+                              <div className="m-data-grid cols-2">
+                                <div className="m-data-cell">
+                                  <span>{L('المطلوب الآن', 'Scaled Qty')}</span>
+                                  <strong style={{ color: 'var(--indigo)' }}>{m.required_qty} {m.unit}</strong>
+                                </div>
+                                <div className="m-data-cell">
+                                  <span>{L('المتاح بالمخزن', 'Available')}</span>
+                                  <strong>{m.net_available} {m.unit}</strong>
+                                </div>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+
+                        <div className="m-data-actions" style={{ justifyContent: 'flex-end', marginTop: 4 }}>
+                          <button type="button" className="btn-ghost" onClick={() => { setShowLaunchModal(false); navigate('formulation'); }}>
+                            {L('تعديل/إضافة تركيبة جديدة', 'Manage Formulas')}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-primary"
+                            disabled={launching || selectedFormulaObj.status !== 'Approved' || !canProduce}
+                            onClick={handleConfirmLaunchBatch}
+                          >
+                            {launching ? L('جاري الإطلاق...', 'Launching...') : L('إطلاق التشغيلة وبدء الوزن فوراً ←', 'Launch & Start Weighing →')}
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

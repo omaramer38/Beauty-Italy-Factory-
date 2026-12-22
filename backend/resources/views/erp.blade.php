@@ -1,14 +1,14 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="ar" dir="rtl">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Beauty Italy Factory ERP · Phase 1 Controlled Core</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>بيوتي إيطالي فاكتوري ERP · نظام إدارة التصنيع الدوائي والتجميلي</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;500;600;700;800&family=Cormorant+Garamond:wght@600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   
-  <!-- Main ERP Stylesheet (Clean Modular CSS) -->
+  <!-- Main ERP Stylesheet (Milano Luxury Atelier & GMP Aesthetic) -->
   <link rel="stylesheet" href="/css/erp.css">
 
   <!-- React 18, Babel Standalone, QRCodeJS & jsQR Client-Side Decoder -->
@@ -33,11 +33,11 @@
 </head>
 <body>
   <div id="root">
-    <div style="min-height: 100vh; display: grid; place-items: center; background: #0f172a; color: white; font-family: sans-serif;">
+    <div style="min-height: 100vh; display: grid; place-items: center; background: linear-gradient(160deg, #131014 0%, #221c24 100%); color: #f5f1ea; font-family: 'Cairo', 'Plus Jakarta Sans', sans-serif;">
       <div style="text-align: center;">
-        <div style="width: 44px; height: 44px; border-radius: 12px; background: #4f46e5; display: grid; place-items: center; margin: 0 auto 16px; font-weight: bold; font-size: 22px;">B</div>
-        <h2 style="font-size: 20px; font-weight: 700;">Beauty Italy Factory ERP</h2>
-        <p style="color: #94a3b8; font-size: 13px; margin-top: 6px;">Loading Phase 1 Controlled Core...</p>
+        <div style="width: 52px; height: 52px; border-radius: 14px; background: linear-gradient(145deg, #e2c07d, #b8893a); color: #131014; display: grid; place-items: center; margin: 0 auto 18px; font-weight: 800; font-size: 26px; box-shadow: 0 8px 24px rgba(184,137,58,0.35);">B</div>
+        <h2 style="font-size: 22px; font-weight: 800; letter-spacing: -0.2px;">Beauty Italy Factory ERP</h2>
+        <p style="color: #d4af63; font-size: 13px; margin-top: 6px;">جاري تحميل نواة التحكم التصنيعي · ISO 22716 GMP...</p>
       </div>
     </div>
   </div>
@@ -62,7 +62,10 @@
   </script>
 
   <script type="text/babel">
-    const { useState, useEffect, useRef } = React;
+    const { useState, useEffect, useRef, createContext, useContext } = React;
+
+    {{-- Localization & Bilingual Engine (AR / EN) --}}
+    @include('components.common.i18n')
 
     {{-- Common Shared Components --}}
     @include('components.common.icons')
@@ -70,13 +73,17 @@
     @include('components.common.omnibox')
 
     {{-- Business Logic Modules --}}
+    @include('components.modules.auth-login')
     @include('components.modules.dashboard')
     @include('components.modules.inventory')
     @include('components.modules.procurement')
     @include('components.modules.formulation')
     @include('components.modules.dispensing')
     @include('components.modules.quality')
+    @include('components.modules.vision-qc')
     @include('components.modules.traceability')
+    @include('components.modules.sales-ai')
+    @include('components.modules.admin')
 
     {{-- Root App Shell & Dispatcher --}}
     @include('components.shell.app-shell')
