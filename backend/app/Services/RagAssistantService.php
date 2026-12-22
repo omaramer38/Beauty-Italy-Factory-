@@ -754,6 +754,7 @@ class RagAssistantService
                 'rag_chunks.id',
                 'rag_chunks.content',
                 'rag_chunks.page_number',
+                'rag_documents.doc_id',
                 'rag_documents.filename',
                 'rag_documents.machine_name'
             );
@@ -832,6 +833,7 @@ class RagAssistantService
             if (!isset($seenSources[$dedupKey])) {
                 $seenSources[$dedupKey] = true;
                 $sources[] = [
+                    'doc_id' => $row->doc_id ?? null,
                     'source_file' => $row->filename,
                     'page_numbers' => $row->page_number ? [(int) $row->page_number] : [],
                 ];
@@ -871,7 +873,7 @@ class RagAssistantService
         return array_slice(array_values(array_unique($tokens)), 0, 12);
     }
 
-    public function uploadDocument(UploadedFile $file, ?string $machineName = null, ?string $uploadedBy = null): array
+    public function uploadDocument(UploadedFile $file, ?string $machineName = null, ?string $uploadedBy = null, ?UploadedFile $originalFile = null): array
     {
         // Forward to external RAG if configured and reachable
         if ($this->isExternalConfigured()) {
@@ -934,17 +936,19 @@ class RagAssistantService
             return ['ok' => false, 'status' => 422, 'error' => 'Uploaded file appears to be empty after text extraction.'];
         }
 
-        $cleanFilename = mb_substr($file->getClientOriginalName() ?: ('manual.' . $ext), 0, 255);
+        $fileToArchive = $originalFile ?? $file;
+        $archiveExt = strtolower($fileToArchive->getClientOriginalExtension() ?: $ext);
+        $cleanFilename = mb_substr($fileToArchive->getClientOriginalName() ?: ($file->getClientOriginalName() ?: ('manual.' . $archiveExt)), 0, 255);
         $cleanMachine = $machineName && trim($machineName) !== '' ? mb_substr(trim($machineName), 0, 150) : null;
 
-        DB::transaction(function () use ($docId, $cleanFilename, $cleanMachine, $chunks, $file, $ext, $uploadedBy) {
+        DB::transaction(function () use ($docId, $cleanFilename, $cleanMachine, $chunks, $fileToArchive, $archiveExt, $uploadedBy) {
             $ragDocId = DB::table('rag_documents')->insertGetId([
                 'doc_id' => $docId,
                 'filename' => $cleanFilename,
                 'machine_name' => $cleanMachine,
                 'chunk_count' => count($chunks),
-                'file_size' => (int) $file->getSize(),
-                'extension' => mb_substr($ext, 0, 16),
+                'file_size' => (int) $fileToArchive->getSize(),
+                'extension' => mb_substr($archiveExt, 0, 16),
                 'uploaded_by' => $uploadedBy ? mb_substr($uploadedBy, 0, 120) : null,
                 'created_at' => now(),
                 'updated_at' => now(),
@@ -971,6 +975,18 @@ class RagAssistantService
             }
         });
 
+        // Archive original file privately in storage/app/rag_manuals so authenticated users can open cited pages
+        try {
+            $dir = storage_path('app/rag_manuals');
+            if (!is_dir($dir)) {
+                @mkdir($dir, 0775, true);
+            }
+            $safeArchiveExt = preg_replace('/[^a-z0-9]/i', '', $archiveExt) ?: 'txt';
+            $fileToArchive->move($dir, "{$docId}.{$safeArchiveExt}");
+        } catch (Throwable $e) {
+            Log::warning('Could not archive RAG manual file', ['doc_id' => $docId, 'error' => $e->getMessage()]);
+        }
+
         return [
             'ok' => true,
             'status' => 200,
@@ -985,6 +1001,39 @@ class RagAssistantService
         ];
     }
 
+    public function getArchivedFilePath(string $docId): ?array
+    {
+        $safeId = preg_replace('/[^a-zA-Z0-9._-]/', '', $docId);
+        if ($safeId === '' || !$this->hasLocalTables()) {
+            return null;
+        }
+        $doc = DB::table('rag_documents')->where('doc_id', $safeId)->first();
+        if (!$doc) {
+            return null;
+        }
+        $matches = glob(storage_path("app/rag_manuals/{$safeId}.*")) ?: [];
+        if (empty($matches) || !is_file($matches[0])) {
+            return null;
+        }
+        $ext = strtolower(pathinfo($matches[0], PATHINFO_EXTENSION));
+        $mime = match ($ext) {
+            'pdf' => 'application/pdf',
+            'txt', 'md', 'csv' => 'text/plain; charset=utf-8',
+            'docx' => 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+            'doc' => 'application/msword',
+            'xlsx' => 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            'xls' => 'application/vnd.ms-excel',
+            default => 'application/octet-stream',
+        };
+
+        return [
+            'path' => $matches[0],
+            'filename' => $doc->filename,
+            'mime' => $mime,
+            'extension' => $ext,
+        ];
+    }
+
     public function deleteDocument(string $docId): array
     {
         $safeId = preg_replace('/[^a-zA-Z0-9._-]/', '', $docId);
@@ -995,6 +1044,12 @@ class RagAssistantService
         if ($this->hasLocalTables()) {
             $deleted = DB::table('rag_documents')->where('doc_id', $safeId)->delete();
             if ($deleted > 0) {
+                foreach (glob(storage_path("app/rag_manuals/{$safeId}.*")) ?: [] as $f) {
+                    if (is_file($f)) {
+                        @unlink($f);
+                    }
+                }
+
                 return ['ok' => true, 'status' => 200, 'data' => ['deleted' => true, 'doc_id' => $safeId]];
             }
         }

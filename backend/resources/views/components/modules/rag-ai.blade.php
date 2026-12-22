@@ -232,6 +232,9 @@ function RagAssistant({ user, notify }) {
 
       const formData = new FormData();
       formData.append('file', fileToUpload);
+      if (fileToUpload !== uploadFile) {
+        formData.append('original_file', uploadFile);
+      }
       if (uploadMachine.trim()) formData.append('machine_name', uploadMachine.trim());
 
       const token = window.getAuthToken ? window.getAuthToken() : '';
@@ -265,6 +268,36 @@ function RagAssistant({ user, notify }) {
     } finally {
       setUploading(false);
       setUploadProgress('');
+    }
+  };
+
+  const openDocument = async (docId, pageNum = null) => {
+    if (!docId) return;
+    setErrorMsg('');
+    try {
+      const token = window.getAuthToken ? window.getAuthToken() : '';
+      const headers = {};
+      if (token) headers['Authorization'] = `Bearer ${token}`;
+
+      const res = await fetch(`/api/v1/ai/assistant/documents/${encodeURIComponent(docId)}/view`, { headers });
+      if (res.status === 401) {
+        if (window.setAuthToken) window.setAuthToken('');
+        window.dispatchEvent(new CustomEvent('bif:unauthorized'));
+        return;
+      }
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        setErrorMsg(errData?.message || L('تعذر فتح الملف. احذف الملف وأعد رفعه مرة واحدة لتفعيل المعاينة.', 'Could not open file. Delete and re-upload it once to enable browser preview.'));
+        return;
+      }
+      const blob = await res.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const isPdf = (blob.type || '').includes('pdf');
+      const targetUrl = isPdf && pageNum ? `${blobUrl}#page=${pageNum}` : blobUrl;
+      window.open(targetUrl, '_blank', 'noopener,noreferrer');
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+    } catch (err) {
+      setErrorMsg(L('حدث خطأ أثناء فتح الملف.', 'Unexpected error opening document.'));
     }
   };
 
@@ -392,11 +425,25 @@ function RagAssistant({ user, notify }) {
                     </div>
                   )}
                   {!isUser && Array.isArray(msg.citations) && msg.citations.length > 0 && (
-                    <div style={{ marginTop: 8, paddingTop: 8, borderTop: '1px solid var(--stone-200)', fontSize: 11, color: 'var(--stone-500)' }}>
-                      <strong>{L('المصادر:', 'Sources:')}</strong>
-                      {msg.citations.map((c, i) => (
-                        <div key={i}>• {c.file}{c.pages?.length ? ` (${L('صفحة', 'p.')} ${c.pages.join(', ')})` : ''}</div>
-                      ))}
+                    <div style={{ marginTop: 8, paddingTop: 8, borderTop: '1px solid var(--stone-200)', fontSize: 11, color: 'var(--stone-500)', display: 'flex', flexDirection: 'column', gap: 5 }}>
+                      <strong>{L('المصادر (اضغط لفتح الملف):', 'Sources (click to open):')}</strong>
+                      {msg.citations.map((c, i) => {
+                        const pageNum = Array.isArray(c.pages) && c.pages.length > 0 ? c.pages[0] : null;
+                        const label = `${c.file}${c.pages?.length ? ` (${L('صفحة', 'p.')} ${c.pages.join(', ')})` : ''}`;
+                        return c.doc_id ? (
+                          <button
+                            key={i}
+                            type="button"
+                            onClick={() => openDocument(c.doc_id, pageNum)}
+                            style={{ textAlign: 'start', background: 'var(--stone-50)', border: '1px solid var(--stone-200)', borderRadius: 8, padding: '4px 8px', fontSize: 11, color: 'var(--noir-900)', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 6, width: 'fit-content', maxWidth: '100%' }}
+                          >
+                            <Icon name="file" size={13}/>
+                            <span style={{ textDecoration: 'underline', overflow: 'hidden', textOverflow: 'ellipsis' }}>{label}</span>
+                          </button>
+                        ) : (
+                          <div key={i}>• {label}</div>
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -464,7 +511,15 @@ function RagAssistant({ user, notify }) {
                 <tbody>
                   {documents.map((doc, idx) => (
                     <tr key={doc.doc_id || doc.id || idx}>
-                      <td><strong style={{ fontSize: 12 }}>{doc.filename || doc.name || doc.source_file || '—'}</strong></td>
+                      <td>
+                        <button
+                          type="button"
+                          onClick={() => openDocument(doc.doc_id || doc.id)}
+                          style={{ background: 'none', border: 0, padding: 0, textAlign: 'start', cursor: 'pointer', color: 'var(--noir-950)', textDecoration: 'underline', fontWeight: 700, fontSize: 12 }}
+                        >
+                          {doc.filename || doc.name || doc.source_file || '—'}
+                        </button>
+                      </td>
                       <td style={{ fontSize: 12 }}>{doc.machine_name || '—'}</td>
                       <td>{doc.chunk_count ?? doc.chunks ?? '—'}</td>
                       {canManageDocs && (

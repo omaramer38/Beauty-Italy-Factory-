@@ -143,6 +143,7 @@ Route::prefix('v1')->group(function () {
             Route::get('/status', [RagAssistantController::class, 'status']);
             Route::get('/machines', [RagAssistantController::class, 'machines']);
             Route::get('/documents', [RagAssistantController::class, 'documents']);
+            Route::get('/documents/{docId}/view', [RagAssistantController::class, 'viewDocument']);
             Route::post('/chat', [RagAssistantController::class, 'chat'])->middleware('throttle:20,1');
 
             Route::middleware('erp.role:Admin,QA Manager,R&D Chemist')->group(function () {

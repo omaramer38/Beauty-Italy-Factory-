@@ -81,6 +81,7 @@ class RagAssistantController extends Controller
                 }
                 $pages = $source['page_numbers'] ?? (isset($source['page_number']) ? [$source['page_number']] : []);
                 $citations[] = [
+                    'doc_id' => $source['doc_id'] ?? null,
                     'file' => $source['source_file'] ?? ($source['document_name'] ?? 'Manual'),
                     'pages' => array_values(array_filter((array) $pages)),
                 ];
@@ -117,13 +118,15 @@ class RagAssistantController extends Controller
         $maxKb = $this->ragService->maxUploadKb();
         $validated = $request->validate([
             'file' => "required|file|mimes:pdf,docx,doc,txt,csv,xlsx,xls|max:{$maxKb}",
+            'original_file' => "nullable|file|mimes:pdf,docx,doc,txt,csv,xlsx,xls|max:{$maxKb}",
             'machine_name' => 'nullable|string|max:150',
         ]);
 
         $res = $this->ragService->uploadDocument(
             $request->file('file'),
             $validated['machine_name'] ?? null,
-            $request->user()?->name
+            $request->user()?->name,
+            $request->file('original_file')
         );
 
         if (!$res['ok']) {
@@ -146,6 +149,24 @@ class RagAssistantController extends Controller
         );
 
         return response()->json($res['data']);
+    }
+
+    public function viewDocument(string $docId)
+    {
+        $info = $this->ragService->getArchivedFilePath($docId);
+        if (!$info) {
+            return response()->json([
+                'message' => 'Original file is not archived for this document. Delete and re-upload it once to enable browser preview.',
+            ], 404);
+        }
+
+        $safeDownloadName = preg_replace('/[^\w.\- ]+/u', '_', $info['filename']) ?: ('manual.' . $info['extension']);
+
+        return response()->file($info['path'], [
+            'Content-Type' => $info['mime'],
+            'Content-Disposition' => 'inline; filename="' . $safeDownloadName . '"',
+            'X-Content-Type-Options' => 'nosniff',
+        ]);
     }
 
     public function deleteDocument(Request $request, string $docId)
