@@ -412,84 +412,137 @@ class RagAssistantService
 
     private function callGemini(string $apiKey, string $systemPrompt, string $userPrompt, bool $isArabic): array
     {
-        $configured = trim((string) config('services.rag_assistant.gemini_model', 'gemini-2.0-flash'));
+        $cachedModel = Cache::get('rag_gemini_active_model');
+        $configured = trim((string) config('services.rag_assistant.gemini_model', 'gemini-2.5-flash'));
         $candidates = array_values(array_unique(array_filter([
+            is_string($cachedModel) ? $cachedModel : null,
             $configured,
-            'gemini-2.0-flash',
-            'gemini-2.0-flash-lite',
-            'gemini-1.5-flash-latest',
             'gemini-2.5-flash',
+            'gemini-2.5-flash-lite',
+            'gemini-2.0-flash',
+            'gemini-flash-latest',
         ])));
 
         $lastError = null;
         $lastStatus = 0;
 
-        foreach ($candidates as $model) {
+        $attempt = function (string $model) use ($apiKey, $systemPrompt, $userPrompt, $isArabic) {
             $url = "https://generativelanguage.googleapis.com/v1beta/models/{$model}:generateContent?key=" . rawurlencode($apiKey);
+            $res = Http::acceptJson()
+                ->asJson()
+                ->connectTimeout(5)
+                ->timeout(25)
+                ->post($url, [
+                    'system_instruction' => [
+                        'parts' => [['text' => $systemPrompt]],
+                    ],
+                    'contents' => [
+                        ['role' => 'user', 'parts' => [['text' => $userPrompt]]],
+                    ],
+                    'generationConfig' => [
+                        'temperature' => 0.2,
+                    ],
+                ]);
 
-            try {
-                $res = Http::acceptJson()
-                    ->asJson()
-                    ->connectTimeout(5)
-                    ->timeout(25)
-                    ->post($url, [
-                        'system_instruction' => [
-                            'parts' => [['text' => $systemPrompt]],
-                        ],
-                        'contents' => [
-                            ['role' => 'user', 'parts' => [['text' => $userPrompt]]],
-                        ],
-                        'generationConfig' => [
-                            'temperature' => 0.2,
-                        ],
-                    ]);
-
-                if ($res->status() === 429) {
-                    return [
-                        'ok' => false,
-                        'quota_exceeded' => true,
-                        'error' => $isArabic
-                            ? '⚠ الليميت المجاني لـ Google Gemini خلص النهارده — اختار Groq أو MySQL Search من القائمة فوق!'
-                            : '⚠ Google Gemini free quota exceeded — switch to Groq or MySQL Search above!',
-                    ];
-                }
-
-                // Auto-try next fallback model only on 404 (model ID unavailable)
-                if ($res->status() === 404) {
-                    $lastStatus = 404;
-                    $lastError = (string) data_get($res->json(), 'error.message', 'Model not found');
-                    continue;
-                }
-
-                if (!$res->successful()) {
-                    $msg = (string) data_get($res->json(), 'error.message', '');
-
-                    return [
-                        'ok' => false,
-                        'quota_exceeded' => false,
-                        'error' => $isArabic
-                            ? "تعذر الاتصال بـ Gemini (HTTP {$res->status()})" . ($msg ? ": {$msg}" : '') . ' — تم عرض نتيجة بحث MySQL.'
-                            : "Gemini request failed (HTTP {$res->status()})" . ($msg ? ": {$msg}" : '') . ' — showing MySQL search results.',
-                    ];
-                }
-
-                $text = trim((string) data_get($res->json(), 'candidates.0.content.parts.0.text', ''));
-                if ($text === '') {
-                    return [
-                        'ok' => false,
-                        'quota_exceeded' => false,
-                        'error' => $isArabic ? 'لم يرجع Gemini نصاً — تم عرض نتيجة بحث MySQL.' : 'Gemini returned an empty response — showing MySQL search results.',
-                    ];
-                }
-
-                return ['ok' => true, 'text' => $text];
-            } catch (Throwable) {
+            if ($res->status() === 429) {
                 return [
+                    'done' => true,
                     'ok' => false,
-                    'quota_exceeded' => false,
-                    'error' => $isArabic ? 'انتهت مهلة الاتصال بـ Gemini — تم عرض نتيجة بحث MySQL.' : 'Gemini request timed out — showing MySQL search results.',
+                    'quota_exceeded' => true,
+                    'error' => $isArabic
+                        ? '⚠ الليميت المجاني لـ Google Gemini خلص النهارده — اختار Groq أو MySQL Search من القائمة فوق!'
+                        : '⚠ Google Gemini free quota exceeded — switch to Groq or MySQL Search above!',
                 ];
             }
+
+            if ($res->status() === 404) {
+                return [
+                    'done' => false,
+                    'status' => 404,
+                    'error' => (string) data_get($res->json(), 'error.message', 'Model not found'),
+                ];
+            }
+
+            if (!$res->successful()) {
+                $msg = (string) data_get($res->json(), 'error.message', '');
+
+                return [
+                    'done' => true,
+                    'ok' => false,
+                    'quota_exceeded' => false,
+                    'error' => $isArabic
+                        ? "تعذر الاتصال بـ Gemini (HTTP {$res->status()})" . ($msg ? ": {$msg}" : '') . ' — تم عرض نتيجة بحث MySQL.'
+                        : "Gemini request failed (HTTP {$res->status()})" . ($msg ? ": {$msg}" : '') . ' — showing MySQL search results.',
+                ];
+            }
+
+            $text = trim((string) data_get($res->json(), 'candidates.0.content.parts.0.text', ''));
+            if ($text === '') {
+                return [
+                    'done' => true,
+                    'ok' => false,
+                    'quota_exceeded' => false,
+                    'error' => $isArabic ? 'لم يرجع Gemini نصاً — تم عرض نتيجة بحث MySQL.' : 'Gemini returned an empty response — showing MySQL search results.',
+                ];
+            }
+
+            Cache::put('rag_gemini_active_model', $model, now()->addHours(6));
+
+            return ['done' => true, 'ok' => true, 'text' => $text];
+        };
+
+        try {
+            foreach ($candidates as $model) {
+                $out = $attempt($model);
+                if (!empty($out['done'])) {
+                    return $out;
+                }
+                $lastStatus = $out['status'] ?? 404;
+                $lastError = $out['error'] ?? 'Model not found';
+            }
+
+            // Auto-discover a live generateContent model directly from Google ListModels
+            $listRes = Http::acceptJson()
+                ->connectTimeout(5)
+                ->timeout(10)
+                ->get('https://generativelanguage.googleapis.com/v1beta/models?key=' . rawurlencode($apiKey));
+
+            if ($listRes->successful()) {
+                $models = $listRes->json('models') ?? [];
+                $available = [];
+                foreach ($models as $m) {
+                    $methods = $m['supportedGenerationMethods'] ?? [];
+                    $fullName = (string) ($m['name'] ?? '');
+                    if (in_array('generateContent', $methods, true) && str_starts_with($fullName, 'models/gemini')) {
+                        $short = substr($fullName, 7);
+                        if (!in_array($short, $candidates, true)) {
+                            $available[] = $short;
+                        }
+                    }
+                }
+                // Prefer flash models for speed & free tier
+                usort($available, function ($a, $b) {
+                    $sa = str_contains($a, 'flash') ? 0 : 1;
+                    $sb = str_contains($b, 'flash') ? 0 : 1;
+
+                    return $sa <=> $sb;
+                });
+
+                foreach (array_slice($available, 0, 3) as $model) {
+                    $out = $attempt($model);
+                    if (!empty($out['done'])) {
+                        return $out;
+                    }
+                    $lastStatus = $out['status'] ?? 404;
+                    $lastError = $out['error'] ?? 'Model not found';
+                }
+            }
+        } catch (Throwable) {
+            return [
+                'ok' => false,
+                'quota_exceeded' => false,
+                'error' => $isArabic ? 'انتهت مهلة الاتصال بـ Gemini — تم عرض نتيجة بحث MySQL.' : 'Gemini request timed out — showing MySQL search results.',
+            ];
         }
 
         return [
