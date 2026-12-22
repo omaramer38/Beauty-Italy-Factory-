@@ -79,7 +79,7 @@ return [
         'connect_timeout' => (int) env('RAG_CONNECT_TIMEOUT', 5),
         'max_upload_kb' => (int) env('RAG_MAX_UPLOAD_KB', 20480),
         'gemini_api_key' => env('GEMINI_API_KEY'),
-        'gemini_model' => env('GEMINI_MODEL', 'gemini-2.5-flash'),
+        'gemini_model' => env('GEMINI_MODEL', 'gemini-2.0-flash'),
         'groq_api_key' => env('GROQ_API_KEY'),
         'groq_model' => env('GROQ_MODEL', 'llama-3.3-70b-versatile'),
     ],

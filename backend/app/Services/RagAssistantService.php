@@ -317,7 +317,7 @@ class RagAssistantService
             }
         }
 
-        $contextBlock = $hasContext ? (string) ($localData['answer'] ?? '') : '';
+        $contextBlock = $hasContext ? (string) ($localResult['llm_context'] ?? $localData['answer'] ?? '') : '';
         $systemPrompt = $isArabic
             ? "أنت مساعد فني ذكي لمصنع بيوتي إيطالي لمستحضرات التجميل. أجب باللغة العربية بوضوح واختصار. اعتمد على مقاطع الكتالوج المرفقة أدناه إن وُجدت، ولا تخترع أرقاماً أو أعطالاً غير موجودة في المرجع."
             : "You are a technical assistant for Beauty Italy Cosmetics Factory. Answer concisely in English. Rely strictly on the attached manual excerpts when provided and do not invent specs or fault codes.";
@@ -412,63 +412,93 @@ class RagAssistantService
 
     private function callGemini(string $apiKey, string $systemPrompt, string $userPrompt, bool $isArabic): array
     {
-        $model = (string) config('services.rag_assistant.gemini_model', 'gemini-2.5-flash');
-        $url = "https://generativelanguage.googleapis.com/v1beta/models/{$model}:generateContent?key=" . rawurlencode($apiKey);
+        $configured = trim((string) config('services.rag_assistant.gemini_model', 'gemini-2.0-flash'));
+        $candidates = array_values(array_unique(array_filter([
+            $configured,
+            'gemini-2.0-flash',
+            'gemini-2.0-flash-lite',
+            'gemini-1.5-flash-latest',
+            'gemini-2.5-flash',
+        ])));
 
-        try {
-            $res = Http::acceptJson()
-                ->asJson()
-                ->connectTimeout(5)
-                ->timeout(25)
-                ->post($url, [
-                    'system_instruction' => [
-                        'parts' => [['text' => $systemPrompt]],
-                    ],
-                    'contents' => [
-                        ['role' => 'user', 'parts' => [['text' => $userPrompt]]],
-                    ],
-                    'generationConfig' => [
-                        'temperature' => 0.2,
-                    ],
-                ]);
+        $lastError = null;
+        $lastStatus = 0;
 
-            if ($res->status() === 429) {
-                return [
-                    'ok' => false,
-                    'quota_exceeded' => true,
-                    'error' => $isArabic
-                        ? '⚠ الليميت المجاني لـ Google Gemini خلص النهارده — اختار Groq أو MySQL Search من القائمة فوق!'
-                        : '⚠ Google Gemini free quota exceeded — switch to Groq or MySQL Search above!',
-                ];
-            }
+        foreach ($candidates as $model) {
+            $url = "https://generativelanguage.googleapis.com/v1beta/models/{$model}:generateContent?key=" . rawurlencode($apiKey);
 
-            if (!$res->successful()) {
+            try {
+                $res = Http::acceptJson()
+                    ->asJson()
+                    ->connectTimeout(5)
+                    ->timeout(25)
+                    ->post($url, [
+                        'system_instruction' => [
+                            'parts' => [['text' => $systemPrompt]],
+                        ],
+                        'contents' => [
+                            ['role' => 'user', 'parts' => [['text' => $userPrompt]]],
+                        ],
+                        'generationConfig' => [
+                            'temperature' => 0.2,
+                        ],
+                    ]);
+
+                if ($res->status() === 429) {
+                    return [
+                        'ok' => false,
+                        'quota_exceeded' => true,
+                        'error' => $isArabic
+                            ? '⚠ الليميت المجاني لـ Google Gemini خلص النهارده — اختار Groq أو MySQL Search من القائمة فوق!'
+                            : '⚠ Google Gemini free quota exceeded — switch to Groq or MySQL Search above!',
+                    ];
+                }
+
+                // Auto-try next fallback model only on 404 (model ID unavailable)
+                if ($res->status() === 404) {
+                    $lastStatus = 404;
+                    $lastError = (string) data_get($res->json(), 'error.message', 'Model not found');
+                    continue;
+                }
+
+                if (!$res->successful()) {
+                    $msg = (string) data_get($res->json(), 'error.message', '');
+
+                    return [
+                        'ok' => false,
+                        'quota_exceeded' => false,
+                        'error' => $isArabic
+                            ? "تعذر الاتصال بـ Gemini (HTTP {$res->status()})" . ($msg ? ": {$msg}" : '') . ' — تم عرض نتيجة بحث MySQL.'
+                            : "Gemini request failed (HTTP {$res->status()})" . ($msg ? ": {$msg}" : '') . ' — showing MySQL search results.',
+                    ];
+                }
+
+                $text = trim((string) data_get($res->json(), 'candidates.0.content.parts.0.text', ''));
+                if ($text === '') {
+                    return [
+                        'ok' => false,
+                        'quota_exceeded' => false,
+                        'error' => $isArabic ? 'لم يرجع Gemini نصاً — تم عرض نتيجة بحث MySQL.' : 'Gemini returned an empty response — showing MySQL search results.',
+                    ];
+                }
+
+                return ['ok' => true, 'text' => $text];
+            } catch (Throwable) {
                 return [
                     'ok' => false,
                     'quota_exceeded' => false,
-                    'error' => $isArabic
-                        ? "تعذر الاتصال بـ Gemini (HTTP {$res->status()}) — تم عرض نتيجة بحث MySQL."
-                        : "Gemini request failed (HTTP {$res->status()}) — showing MySQL search results.",
+                    'error' => $isArabic ? 'انتهت مهلة الاتصال بـ Gemini — تم عرض نتيجة بحث MySQL.' : 'Gemini request timed out — showing MySQL search results.',
                 ];
             }
-
-            $text = trim((string) data_get($res->json(), 'candidates.0.content.parts.0.text', ''));
-            if ($text === '') {
-                return [
-                    'ok' => false,
-                    'quota_exceeded' => false,
-                    'error' => $isArabic ? 'لم يرجع Gemini نصاً — تم عرض نتيجة بحث MySQL.' : 'Gemini returned an empty response — showing MySQL search results.',
-                ];
-            }
-
-            return ['ok' => true, 'text' => $text];
-        } catch (Throwable) {
-            return [
-                'ok' => false,
-                'quota_exceeded' => false,
-                'error' => $isArabic ? 'انتهت مهلة الاتصال بـ Gemini — تم عرض نتيجة بحث MySQL.' : 'Gemini request timed out — showing MySQL search results.',
-            ];
         }
+
+        return [
+            'ok' => false,
+            'quota_exceeded' => false,
+            'error' => $isArabic
+                ? "موديل Gemini غير متاح (HTTP {$lastStatus}): {$lastError} — اختار Groq أو عدّل GEMINI_MODEL."
+                : "Gemini model unavailable (HTTP {$lastStatus}): {$lastError} — switch to Groq or update GEMINI_MODEL.",
+        ];
     }
 
     private function callGroq(string $apiKey, string $systemPrompt, string $userPrompt, bool $isArabic): array
@@ -626,10 +656,12 @@ class RagAssistantService
         }
 
         usort($scored, fn ($a, $b) => $b['score'] <=> $a['score']);
-        $top = array_slice($scored, 0, 3);
+        $top = array_slice($scored, 0, 5);
 
         $answerParts = [];
+        $llmContextParts = [];
         $sources = [];
+        $seenSources = [];
         $header = $isArabic
             ? "وجدت هذه الفقرات المطابقة من كتالوجات المصنع:\n"
             : "Here are the most relevant passages from your factory manuals:\n";
@@ -637,24 +669,31 @@ class RagAssistantService
 
         foreach ($top as $idx => $item) {
             $row = $item['row'];
-            $snippet = mb_substr(trim($row->content), 0, 650);
-            if (mb_strlen(trim($row->content)) > 650) {
+            $fullText = trim($row->content);
+            $snippet = mb_substr($fullText, 0, 900);
+            if (mb_strlen($fullText) > 900) {
                 $snippet .= '…';
             }
             $num = $idx + 1;
             $pageLabel = $row->page_number ? ($isArabic ? " (صفحة {$row->page_number})" : " (p. {$row->page_number})") : '';
             $answerParts[] = "[{$num}] {$row->filename}{$pageLabel}:\n{$snippet}";
+            $llmContextParts[] = "[{$num}] {$row->filename}{$pageLabel}:\n{$fullText}";
 
-            $sources[] = [
-                'source_file' => $row->filename,
-                'page_numbers' => $row->page_number ? [(int) $row->page_number] : [],
-            ];
+            $dedupKey = $row->filename . '|' . ($row->page_number ?? '');
+            if (!isset($seenSources[$dedupKey])) {
+                $seenSources[$dedupKey] = true;
+                $sources[] = [
+                    'source_file' => $row->filename,
+                    'page_numbers' => $row->page_number ? [(int) $row->page_number] : [],
+                ];
+            }
         }
 
         return [
             'ok' => true,
             'status' => 200,
             'mode' => 'local_mysql',
+            'llm_context' => implode("\n\n", $llmContextParts),
             'data' => [
                 'answer' => implode("\n\n", $answerParts),
                 'detected_language' => $isArabic ? 'ar' : 'en',
@@ -835,6 +874,24 @@ class RagAssistantService
             $raw = @file_get_contents($path);
             if ($raw === false || trim($raw) === '') {
                 return [];
+            }
+
+            // Preserve real page numbers when manuals contain "[Page X]" markers
+            if (preg_match_all('/\[Page\s+(\d+)\]/i', $raw, $markers, PREG_OFFSET_CAPTURE) && count($markers[0]) > 0) {
+                $pages = [];
+                $total = count($markers[0]);
+                for ($i = 0; $i < $total; $i++) {
+                    $pageNum = (int) $markers[1][$i][0];
+                    $startPos = $markers[0][$i][1] + strlen($markers[0][$i][0]);
+                    $endPos = ($i + 1 < $total) ? $markers[0][$i + 1][1] : strlen($raw);
+                    $pageText = trim(substr($raw, $startPos, $endPos - $startPos));
+                    if ($pageText !== '') {
+                        $pages[$pageNum] = isset($pages[$pageNum]) ? ($pages[$pageNum] . "\n" . $pageText) : $pageText;
+                    }
+                }
+                if (!empty($pages)) {
+                    return $pages;
+                }
             }
 
             return [1 => $raw];
