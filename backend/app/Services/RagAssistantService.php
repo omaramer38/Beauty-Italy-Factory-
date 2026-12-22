@@ -354,6 +354,28 @@ class RagAssistantService
                 ];
             }
 
+            // In Auto mode, seamlessly fail over to Groq before showing raw MySQL excerpts
+            if ($selectedProvider === 'auto' && $groqKey !== '') {
+                $fallbackLlm = $this->callGroq($groqKey, $systemPrompt, $userPrompt, $isArabic);
+                if ($fallbackLlm['ok']) {
+                    return [
+                        'ok' => true,
+                        'status' => 200,
+                        'provider_used' => 'groq',
+                        'quota_exceeded' => false,
+                        'notice' => $isArabic
+                            ? 'Gemini مشغول حالياً — تم الرد تلقائياً عبر Groq.'
+                            : 'Gemini was temporarily busy — answered automatically via Groq.',
+                        'data' => [
+                            'answer' => $fallbackLlm['text'],
+                            'detected_language' => $isArabic ? 'ar' : 'en',
+                            'is_fallback' => !$hasContext,
+                            'sources' => $sources,
+                        ],
+                    ];
+                }
+            }
+
             return [
                 'ok' => true,
                 'status' => 200,
@@ -455,11 +477,12 @@ class RagAssistantService
                 ];
             }
 
-            if ($res->status() === 404) {
+            // Auto-try next fallback model on 404 (not found) or 503 (temporary high demand)
+            if ($res->status() === 404 || $res->status() === 503) {
                 return [
                     'done' => false,
-                    'status' => 404,
-                    'error' => (string) data_get($res->json(), 'error.message', 'Model not found'),
+                    'status' => $res->status(),
+                    'error' => (string) data_get($res->json(), 'error.message', 'Model unavailable'),
                 ];
             }
 
@@ -596,11 +619,12 @@ class RagAssistantService
                 ];
             }
 
-            if ($res->status() === 404) {
+            // Auto-try next fallback model on 404 (not found) or 503 (temporary high demand)
+            if ($res->status() === 404 || $res->status() === 503) {
                 return [
                     'done' => false,
-                    'status' => 404,
-                    'error' => (string) data_get($res->json(), 'error.message', 'Model not found'),
+                    'status' => $res->status(),
+                    'error' => (string) data_get($res->json(), 'error.message', 'Model unavailable'),
                 ];
             }
 
