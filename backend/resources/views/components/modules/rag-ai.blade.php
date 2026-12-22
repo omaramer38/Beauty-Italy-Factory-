@@ -165,6 +165,8 @@ function RagAssistant({ user, notify }) {
   const health = statusData?.health || {};
   const isOnline = Boolean(health.online);
   const trHealthMsg = (h) => {
+    if (h?.mode === 'local_mysql' && h?.online) return L('يعمل مباشرة من قاعدة بيانات MySQL على Hostinger — مجاني 100% وبدون أي حد استخدام (24/7).', 'Built-in Hostinger MySQL Knowledge Base active — 100% Free, 24/7, Zero Quotas.');
+    if (h?.status === 'migration_needed') return L('يجب تشغيل php artisan migrate --force لتفعيل جداول قاعدة المعرفة.', 'Run php artisan migrate --force to initialize knowledge base tables.');
     if (h?.online && h?.ollama_connected) return L('المساعد الذكي و Ollama متصلان وجاهزان.', 'RAG Assistant & Ollama LLM are online and ready.');
     if (h?.online) return L('الخدمة متصلة ولكن Ollama غير متصل حالياً.', 'RAG service is reachable, but Ollama LLM is offline.');
     if (h?.status === 'disabled') return L('الخدمة معطّلة مؤقتاً من ملف الإعدادات.', 'RAG Assistant is disabled via RAG_ENABLED=false.');

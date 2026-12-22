@@ -116,7 +116,8 @@ class RagAssistantController extends Controller
 
         $res = $this->ragService->uploadDocument(
             $request->file('file'),
-            $validated['machine_name'] ?? null
+            $validated['machine_name'] ?? null,
+            $request->user()?->name
         );
 
         if (!$res['ok']) {
