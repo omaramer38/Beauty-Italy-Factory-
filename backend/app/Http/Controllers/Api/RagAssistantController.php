@@ -54,7 +54,7 @@ class RagAssistantController extends Controller
             'provider' => 'nullable|string|in:auto,gemini,groq,local_mysql,external_ollama',
             'chat_history' => 'nullable|array|max:20',
             'chat_history.*.role' => 'required_with:chat_history|string|in:user,assistant',
-            'chat_history.*.content' => 'required_with:chat_history|string|max:4000',
+            'chat_history.*.content' => 'required_with:chat_history|string|max:12000',
         ]);
 
         $res = $this->ragService->chat(

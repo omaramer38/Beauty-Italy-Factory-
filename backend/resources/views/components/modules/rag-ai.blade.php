@@ -72,7 +72,10 @@ function RagAssistant({ user, notify }) {
     if (!text || sending) return;
 
     setErrorMsg('');
-    const historyToSend = messages.slice(-10).map(m => ({ role: m.role, content: m.content }));
+    const historyToSend = messages
+      .slice(-8)
+      .filter(m => !m.is_error && m.content)
+      .map(m => ({ role: m.role, content: String(m.content).slice(0, 1500) }));
     const nextUserMsg = { role: 'user', content: text };
     setMessages(prev => [...prev, nextUserMsg]);
     setInput('');
@@ -90,7 +93,12 @@ function RagAssistant({ user, notify }) {
       });
 
       if (!ok) {
-        setErrorMsg(apiErr || L('تعذر الاتصال بالمساعد الذكي.', 'Failed to contact RAG Assistant.'));
+        const msg = apiErr || L('تعذر الاتصال بالمساعد الذكي.', 'Failed to contact RAG Assistant.');
+        setErrorMsg(msg);
+        setMessages(prev => [
+          ...prev,
+          { role: 'assistant', content: `⚠ ${msg}`, is_error: true, citations: [] },
+        ]);
         return;
       }
 
