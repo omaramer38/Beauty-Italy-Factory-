@@ -208,6 +208,78 @@ function SalesAi({ notify }) {
     return 'approved';
   };
 
+  const trPriority = (priority) => {
+    const p = String(priority || '').toLowerCase();
+    if (p === 'critical') return L('حرجة', 'Critical');
+    if (p === 'high') return L('عالية', 'High');
+    if (p === 'medium' || p === 'moderate') return L('متوسطة', 'Medium');
+    if (p === 'low') return L('منخفضة', 'Low');
+    return priority || L('منخفضة', 'Low');
+  };
+
+  const trDirection = (dir) => {
+    const d = String(dir || '').toLowerCase();
+    if (d.includes('increase')) return L('يزيد التوقع', 'Increases prediction');
+    if (d.includes('decrease')) return L('يقلل التوقع', 'Decreases prediction');
+    return dir;
+  };
+
+  const trRecTitle = (title) => {
+    const map = {
+      'Potential Excess Inventory': 'احتمالية فائض مخزون',
+      'Potential Stock Shortage': 'احتمالية عجز مخزون',
+      'Inventory Data Missing': 'بيانات المخزون غير متوفرة',
+      'Negligible Forecasted Demand': 'طلب متوقع ضعيف جداً',
+      'Normal Sales Pattern': 'نمط مبيعات طبيعي',
+      'Sales Anomaly Detected': 'تم رصد تغيّر غير معتاد في المبيعات',
+      'High Demand Expected': 'طلب مرتفع متوقع',
+      'Low Demand Expected': 'طلب منخفض متوقع',
+    };
+    return L(map[title] || title, title);
+  };
+
+  const trRecAction = (action) => {
+    if (!action) return '';
+    const map = {
+      'Inventory coverage is substantially above the configured planning limit. Review stock aging and production plans.':
+        'تغطية المخزون أعلى بكثير من الحد التخطيطي المحدد. راجع صلاحية المخزون وخطط الإنتاج.',
+      'Review available stock, incoming orders and replenishment requirements.':
+        'راجع الرصيد المتاح، وأوامر التوريد القادمة، واحتياجات إعادة التخزين.',
+      'Provide current_stock to unlock stock coverage and shortage assessments.':
+        'أدخل الرصيد الحالي لتفعيل حساب تغطية المخزون وتنبيهات العجز.',
+      'Demand is very low; avoid overproduction and review slow-moving stock.':
+        'الطلب متوقع منخفض جداً؛ تجنّب زيادة الإنتاج وراجع المخزون بطيء الحركة.',
+    };
+    return L(map[action] || action, action);
+  };
+
+  const trHealthMessage = (h) => {
+    if (h?.online) return L('خدمة FactoMind متصلة وجاهزة للعمل.', 'FactoMind Sales AI is online and ready.');
+    if (h?.status === 'disabled') return L('الخدمة معطّلة من ملف الإعدادات.', 'FactoMind Sales AI is disabled via config.');
+    if (h?.status === 'unconfigured') return L('رابط خدمة الذكاء الاصطناعي غير مضاف بعد.', 'FACTOMIND_API_URL is not configured yet.');
+    if (h?.status === 'unreachable') return L('تعذر الوصول لخدمة الذكاء الاصطناعي (قد تكون قيد التشغيل أو نائمة).', 'Could not reach the AI microservice (offline or waking up).');
+    return h?.message || L('تحقق من إعداد FACTOMIND_API_URL في backend/.env', 'Configure FACTOMIND_API_URL in backend/.env');
+  };
+
+  const trFeature = (name) => {
+    const map = {
+      Lag_1: 'مبيعات الأسبوع السابق',
+      Lag_2: 'مبيعات قبل أسبوعين',
+      Lag_3: 'مبيعات قبل 3 أسابيع',
+      Lag_4: 'مبيعات قبل 4 أسابيع',
+      Last_Positive_Sales: 'آخر مبيعات فعلية',
+      Weeks_Since_Last_Sale: 'أسابيع منذ آخر بيع',
+      Positive_Mean_4: 'متوسط المبيعات (4 أسابيع)',
+      Positive_Mean_8: 'متوسط المبيعات (8 أسابيع)',
+      Positive_Mean_52: 'متوسط المبيعات (52 أسبوع)',
+      Rolling_Mean_4: 'المتوسط المتحرك (4 أسابيع)',
+      Rolling_Median_4: 'الوسيط المتحرك (4 أسابيع)',
+      Rolling_Min_4: 'أقل مبيعات (4 أسابيع)',
+      Rolling_Max_4: 'أعلى مبيعات (4 أسابيع)',
+    };
+    return L(map[name] ? `${map[name]} (${name})` : name, name);
+  };
+
   const renderExplainSection = (title, exp) => {
     if (!exp || !Array.isArray(exp.top_factors) || exp.top_factors.length === 0) return null;
     const maxAbs = Math.max(...exp.top_factors.map(f => Math.abs(Number(f.contribution || 0))), 0.0001);
@@ -221,17 +293,17 @@ function SalesAi({ notify }) {
             const positive = val >= 0;
             return (
               <div key={idx} style={{ background: 'var(--stone-50)', border: '1px solid var(--stone-200)', borderRadius: 10, padding: '8px 12px' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, fontSize: 12 }}>
-                  <strong style={{ fontFamily: 'monospace', color: 'var(--noir-900)' }}>{factor.feature}</strong>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, fontSize: 12, flexWrap: 'wrap' }}>
+                  <strong style={{ color: 'var(--noir-900)' }}>{trFeature(factor.feature)}</strong>
                   <span style={{ color: positive ? 'var(--emerald-dark)' : 'var(--rose-dark)', fontWeight: 700 }}>
-                    {positive ? '+' : ''}{val.toFixed(3)} · {factor.direction}
+                    {positive ? '+' : ''}{val.toFixed(3)} · {trDirection(factor.direction)}
                   </span>
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 6 }}>
                   <div style={{ flex: 1, height: 6, borderRadius: 99, background: 'var(--stone-200)', overflow: 'hidden' }}>
                     <div style={{ width: `${pct}%`, height: '100%', background: positive ? 'var(--emerald)' : 'var(--rose)' }}/>
                   </div>
-                  <small style={{ color: 'var(--stone-500)', fontSize: 11 }}>val: {factor.feature_value}</small>
+                  <small style={{ color: 'var(--stone-500)', fontSize: 11 }}>{L('القيمة:', 'val:')} {factor.feature_value}</small>
                 </div>
               </div>
             );
@@ -273,7 +345,7 @@ function SalesAi({ notify }) {
               </Status>
             </div>
             <div style={{ fontSize: 12, color: 'var(--stone-500)', marginTop: 3 }}>
-              {health.message || L('تحقق من إعداد FACTOMIND_API_URL في backend/.env', 'Configure FACTOMIND_API_URL in backend/.env')}
+              {trHealthMessage(health)}
               {health.host && <span style={{ marginInlineStart: 8, fontFamily: 'monospace' }}>({health.host})</span>}
             </div>
           </div>
@@ -403,7 +475,7 @@ function SalesAi({ notify }) {
                   </div>
                 </div>
                 <Status type={priorityTone(forecast.decision_support?.overall_priority)}>
-                  {L('الأولوية:', 'Priority:')} {forecast.decision_support?.overall_priority || 'Low'}
+                  {L('الأولوية:', 'Priority:')} {trPriority(forecast.decision_support?.overall_priority)}
                 </Status>
               </div>
 
@@ -424,7 +496,7 @@ function SalesAi({ notify }) {
                   <small style={{ color: 'var(--stone-500)', fontSize: 11 }}>{L('تغطية المخزون', 'Stock Coverage')}</small>
                   <div style={{ fontSize: 22, fontWeight: 800, color: 'var(--noir-900)', marginTop: 4 }}>
                     {forecast.decision_support?.stock_coverage_weeks != null
-                      ? `${Number(forecast.decision_support.stock_coverage_weeks).toFixed(2)}w`
+                      ? `${Number(forecast.decision_support.stock_coverage_weeks).toFixed(2)} ${L('أسبوع', 'w')}`
                       : '—'}
                   </div>
                 </div>
@@ -443,10 +515,10 @@ function SalesAi({ notify }) {
                     {forecast.decision_support.recommendations.map((rec, idx) => (
                       <div key={idx} style={{ border: '1px solid var(--stone-200)', borderRadius: 10, padding: '10px 12px' }}>
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                          <strong style={{ fontSize: 13 }}>{rec.title}</strong>
-                          <Status type={priorityTone(rec.priority)}>{rec.priority}</Status>
+                          <strong style={{ fontSize: 13 }}>{trRecTitle(rec.title)}</strong>
+                          <Status type={priorityTone(rec.priority)}>{trPriority(rec.priority)}</Status>
                         </div>
-                        <p style={{ margin: '4px 0 0', fontSize: 12, color: 'var(--stone-600)' }}>{rec.action}</p>
+                        <p style={{ margin: '4px 0 0', fontSize: 12, color: 'var(--stone-600)' }}>{trRecAction(rec.action)}</p>
                       </div>
                     ))}
                   </div>
