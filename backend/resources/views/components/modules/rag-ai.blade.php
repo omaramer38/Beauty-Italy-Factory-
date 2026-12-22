@@ -113,19 +113,28 @@ function RagAssistant({ user, notify }) {
   };
 
   const extractPdfWithPdfJs = async (file) => {
-    if (!window.pdfjsLib) return null;
+    if (!window.pdfjsLib) {
+      throw new Error('pdf.js library is not loaded');
+    }
     const arrayBuffer = await file.arrayBuffer();
-    const pdf = await window.pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+    const loadingTask = window.pdfjsLib.getDocument({
+      data: new Uint8Array(arrayBuffer),
+      disableFontFace: true,
+    });
+    const pdf = await loadingTask.promise;
     const pageParts = [];
     for (let i = 1; i <= pdf.numPages; i++) {
       const page = await pdf.getPage(i);
       const textContent = await page.getTextContent();
-      const pageText = textContent.items.map(it => it.str || '').join(' ').replace(/\s+/g, ' ').trim();
+      const pageText = (textContent.items || []).map(it => it.str || '').join(' ').replace(/\s+/g, ' ').trim();
       if (pageText) {
         pageParts.push(`[Page ${i}]\n${pageText}`);
       }
     }
-    return pageParts.length > 0 ? pageParts.join('\n\n') : null;
+    return {
+      numPages: pdf.numPages,
+      text: pageParts.join('\n\n').trim(),
+    };
   };
 
   const handleUpload = async (e) => {
@@ -138,15 +147,28 @@ function RagAssistant({ user, notify }) {
       const lowerName = (uploadFile.name || '').toLowerCase();
 
       // Automatically extract text & real [Page X] markers from compressed PDFs in the browser using pdf.js
-      if (lowerName.endsWith('.pdf') && window.pdfjsLib) {
+      if (lowerName.endsWith('.pdf')) {
+        if (!window.pdfjsLib) {
+          setErrorMsg(L('مكتبة قراءة PDF غير محمّلة — اعمل Ctrl+Shift+R أو ارفع الملف بصيغة TXT / DOCX.', 'pdf.js is not loaded — press Ctrl+Shift+R or upload as TXT / DOCX.'));
+          return;
+        }
         try {
-          const extracted = await extractPdfWithPdfJs(uploadFile);
-          if (extracted && extracted.trim().length > 20) {
-            const baseName = uploadFile.name.replace(/\.pdf$/i, '') + '.txt';
-            fileToUpload = new File([extracted], baseName, { type: 'text/plain' });
+          const pdfRes = await extractPdfWithPdfJs(uploadFile);
+          if (!pdfRes.text || pdfRes.text.length < 15) {
+            setErrorMsg(L(
+              `تم فحص ${pdfRes.numPages} صفحة لكن هذا الـ PDF عبارة عن صور (Scan) بدون نص قابل للتحديد — حوّله لـ .TXT أو .DOCX باستخدام OCR ثم ارفعه.`,
+              `Scanned ${pdfRes.numPages} page(s) but found no selectable text (image-only PDF). Run OCR and upload as .TXT or .DOCX.`
+            ));
+            return;
           }
+          const baseName = uploadFile.name.replace(/\.pdf$/i, '') + '.txt';
+          fileToUpload = new File([pdfRes.text], baseName, { type: 'text/plain' });
         } catch (pdfErr) {
-          console.warn('Browser PDF.js extraction skipped:', pdfErr);
+          setErrorMsg(L(
+            `تعذر استخراج النص من PDF (${pdfErr?.message || 'error'}) — جرّب رفعه بصيغة .TXT أو .DOCX.`,
+            `Could not read PDF in browser (${pdfErr?.message || 'error'}) — try uploading as .TXT or .DOCX.`
+          ));
+          return;
         }
       }
 
