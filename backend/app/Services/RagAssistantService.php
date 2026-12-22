@@ -556,9 +556,21 @@ class RagAssistantService
 
     private function callGroq(string $apiKey, string $systemPrompt, string $userPrompt, bool $isArabic): array
     {
-        $model = (string) config('services.rag_assistant.groq_model', 'llama-3.3-70b-versatile');
+        $cachedModel = Cache::get('rag_groq_active_model');
+        $configured = trim((string) config('services.rag_assistant.groq_model', 'llama-3.3-70b-versatile'));
+        $candidates = array_values(array_unique(array_filter([
+            is_string($cachedModel) ? $cachedModel : null,
+            $configured,
+            'llama-3.3-70b-versatile',
+            'llama-3.1-8b-instant',
+            'openai/gpt-oss-120b',
+            'qwen/qwen3-32b',
+        ])));
 
-        try {
+        $lastStatus = 0;
+        $lastError = '';
+
+        $attempt = function (string $model) use ($apiKey, $systemPrompt, $userPrompt, $isArabic) {
             $res = Http::withToken($apiKey)
                 ->acceptJson()
                 ->asJson()
@@ -575,6 +587,7 @@ class RagAssistantService
 
             if ($res->status() === 429) {
                 return [
+                    'done' => true,
                     'ok' => false,
                     'quota_exceeded' => true,
                     'error' => $isArabic
@@ -583,26 +596,77 @@ class RagAssistantService
                 ];
             }
 
-            if (!$res->successful()) {
+            if ($res->status() === 404) {
                 return [
+                    'done' => false,
+                    'status' => 404,
+                    'error' => (string) data_get($res->json(), 'error.message', 'Model not found'),
+                ];
+            }
+
+            if (!$res->successful()) {
+                $msg = (string) data_get($res->json(), 'error.message', '');
+
+                return [
+                    'done' => true,
                     'ok' => false,
                     'quota_exceeded' => false,
                     'error' => $isArabic
-                        ? "تعذر الاتصال بـ Groq (HTTP {$res->status()}) — تم عرض نتيجة بحث MySQL."
-                        : "Groq request failed (HTTP {$res->status()}) — showing MySQL search results.",
+                        ? "تعذر الاتصال بـ Groq (HTTP {$res->status()})" . ($msg ? ": {$msg}" : '') . ' — تم عرض نتيجة بحث MySQL.'
+                        : "Groq request failed (HTTP {$res->status()})" . ($msg ? ": {$msg}" : '') . ' — showing MySQL search results.',
                 ];
             }
 
             $text = trim((string) data_get($res->json(), 'choices.0.message.content', ''));
             if ($text === '') {
                 return [
+                    'done' => true,
                     'ok' => false,
                     'quota_exceeded' => false,
                     'error' => $isArabic ? 'لم يرجع Groq نصاً — تم عرض نتيجة بحث MySQL.' : 'Groq returned an empty response — showing MySQL search results.',
                 ];
             }
 
-            return ['ok' => true, 'text' => $text];
+            Cache::put('rag_groq_active_model', $model, now()->addHours(6));
+
+            return ['done' => true, 'ok' => true, 'text' => $text];
+        };
+
+        try {
+            foreach ($candidates as $model) {
+                $out = $attempt($model);
+                if (!empty($out['done'])) {
+                    return $out;
+                }
+                $lastStatus = $out['status'] ?? 404;
+                $lastError = $out['error'] ?? 'Model not found';
+            }
+
+            // Auto-discover a live chat model directly from Groq /models API
+            $listRes = Http::withToken($apiKey)
+                ->acceptJson()
+                ->connectTimeout(5)
+                ->timeout(10)
+                ->get('https://api.groq.com/openai/v1/models');
+
+            if ($listRes->successful()) {
+                $models = $listRes->json('data') ?? [];
+                $available = [];
+                foreach ($models as $m) {
+                    $id = (string) ($m['id'] ?? '');
+                    if ($id !== '' && !str_contains($id, 'whisper') && !str_contains($id, 'guard') && !str_contains($id, 'tts') && !in_array($id, $candidates, true)) {
+                        $available[] = $id;
+                    }
+                }
+                foreach (array_slice($available, 0, 3) as $model) {
+                    $out = $attempt($model);
+                    if (!empty($out['done'])) {
+                        return $out;
+                    }
+                    $lastStatus = $out['status'] ?? 404;
+                    $lastError = $out['error'] ?? 'Model not found';
+                }
+            }
         } catch (Throwable) {
             return [
                 'ok' => false,
@@ -610,6 +674,14 @@ class RagAssistantService
                 'error' => $isArabic ? 'انتهت مهلة الاتصال بـ Groq — تم عرض نتيجة بحث MySQL.' : 'Groq request timed out — showing MySQL search results.',
             ];
         }
+
+        return [
+            'ok' => false,
+            'quota_exceeded' => false,
+            'error' => $isArabic
+                ? "موديل Groq غير متاح (HTTP {$lastStatus}): {$lastError} — اختار Google Gemini أو عدّل GROQ_MODEL."
+                : "Groq model unavailable (HTTP {$lastStatus}): {$lastError} — switch to Google Gemini or update GROQ_MODEL.",
+        ];
     }
 
     private function searchLocalKnowledgeBase(string $question, ?string $machineName = null): array
