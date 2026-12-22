@@ -10,10 +10,27 @@ function VisionQc({ notify, navigate, initialSampleNumber }) {
 
   const [selectedFile, setSelectedFile] = useState(null);
   const [previewUrl, setPreviewUrl] = useState('');
+  const [cameraOpen, setCameraOpen] = useState(false);
+  const [cameraStarting, setCameraStarting] = useState(false);
   const [inspecting, setInspecting] = useState(false);
   const [result, setResult] = useState(null);
   const [activeImageTab, setActiveImageTab] = useState('overlay'); // 'overlay' | 'heatmap' | 'yolo' | 'original'
   const [errorMsg, setErrorMsg] = useState('');
+  const videoRef = useRef(null);
+  const streamRef = useRef(null);
+  const nativeCameraInputRef = useRef(null);
+
+  const stopCamera = () => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach(t => t.stop());
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setCameraOpen(false);
+    setCameraStarting(false);
+  };
 
   useEffect(() => {
     if (initialSampleNumber) setSelectedSample(initialSampleNumber);
@@ -22,8 +39,79 @@ function VisionQc({ notify, navigate, initialSampleNumber }) {
   useEffect(() => {
     return () => {
       if (previewUrl) URL.revokeObjectURL(previewUrl);
+      if (streamRef.current) streamRef.current.getTracks().forEach(t => t.stop());
     };
   }, [previewUrl]);
+
+  const setImageFile = (file) => {
+    setErrorMsg('');
+    setResult(null);
+    if (!file) {
+      setSelectedFile(null);
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+      setPreviewUrl('');
+      return false;
+    }
+    const maxKb = Number(statusData?.max_upload_kb || 8192);
+    if (file.size > maxKb * 1024) {
+      setSelectedFile(null);
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+      setPreviewUrl('');
+      setErrorMsg(L(`حجم الصورة أكبر من الحد المسموح (${Math.round(maxKb / 1024)} MB).`, `Image exceeds max allowed size (${Math.round(maxKb / 1024)} MB).`));
+      return false;
+    }
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
+    setSelectedFile(file);
+    setPreviewUrl(URL.createObjectURL(file));
+    return true;
+  };
+
+  const openCamera = async () => {
+    setErrorMsg('');
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      if (nativeCameraInputRef.current) nativeCameraInputRef.current.click();
+      return;
+    }
+    setCameraStarting(true);
+    setCameraOpen(true);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 960 } },
+        audio: false,
+      });
+      streamRef.current = stream;
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+        await videoRef.current.play();
+      }
+    } catch (err) {
+      stopCamera();
+      if (nativeCameraInputRef.current) {
+        nativeCameraInputRef.current.click();
+      } else {
+        setErrorMsg(L('تعذر فتح الكاميرا — تأكد من إعطاء صلاحية الكاميرا للمتصفح.', 'Could not open camera. Please allow camera permission.'));
+      }
+    } finally {
+      setCameraStarting(false);
+    }
+  };
+
+  const captureFromCamera = () => {
+    const video = videoRef.current;
+    if (!video || !video.videoWidth) return;
+    const canvas = document.createElement('canvas');
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    canvas.toBlob((blob) => {
+      if (!blob) return;
+      const captured = new File([blob], `camera-qc-${Date.now()}.jpg`, { type: 'image/jpeg' });
+      setImageFile(captured);
+      stopCamera();
+      notify(L('تم التقاط الصورة من الكاميرا بنجاح', 'Photo captured from camera'));
+    }, 'image/jpeg', 0.92);
+  };
 
   const checkStatus = async (forceRefresh = false) => {
     setStatusLoading(true);
@@ -52,26 +140,8 @@ function VisionQc({ notify, navigate, initialSampleNumber }) {
 
   const handleFileChange = (e) => {
     const file = e.target.files?.[0];
-    setErrorMsg('');
-    setResult(null);
-    if (!file) {
-      setSelectedFile(null);
-      if (previewUrl) URL.revokeObjectURL(previewUrl);
-      setPreviewUrl('');
-      return;
-    }
-    const maxKb = Number(statusData?.max_upload_kb || 8192);
-    if (file.size > maxKb * 1024) {
-      e.target.value = '';
-      setSelectedFile(null);
-      if (previewUrl) URL.revokeObjectURL(previewUrl);
-      setPreviewUrl('');
-      setErrorMsg(L(`حجم الصورة أكبر من الحد المسموح (${Math.round(maxKb / 1024)} MB).`, `Image exceeds max allowed size (${Math.round(maxKb / 1024)} MB).`));
-      return;
-    }
-    if (previewUrl) URL.revokeObjectURL(previewUrl);
-    setSelectedFile(file);
-    setPreviewUrl(URL.createObjectURL(file));
+    const ok = setImageFile(file);
+    if (!ok) e.target.value = '';
   };
 
   const handleInspect = async (e) => {
@@ -234,6 +304,35 @@ function VisionQc({ notify, navigate, initialSampleNumber }) {
             {L('صورة العبوة / المنتج (JPG, PNG, WEBP, BMP)', 'Product / Packaging Photo (JPG, PNG, WEBP, BMP)')}
             <input type="file" accept="image/jpeg,image/png,image/webp,image/bmp" onChange={handleFileChange} className="erp-input"/>
           </label>
+
+          {/* Direct Camera Capture (Mobile rear camera + Desktop/Tablet live webcam) */}
+          <input
+            ref={nativeCameraInputRef}
+            type="file"
+            accept="image/*"
+            capture="environment"
+            onChange={handleFileChange}
+            style={{ display: 'none' }}
+          />
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <Button type="button" variant="secondary" icon="scan" onClick={openCamera} disabled={cameraStarting}>
+              {cameraStarting ? L('جاري فتح الكاميرا...', 'Opening camera...') : L('تصوير مباشر بالكاميرا', 'Take Photo with Camera')}
+            </Button>
+          </div>
+
+          {cameraOpen && (
+            <div style={{ border: '1px solid var(--stone-300)', borderRadius: 12, overflow: 'hidden', background: '#131014', padding: 10, display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <video ref={videoRef} playsInline muted autoPlay style={{ width: '100%', maxHeight: 280, borderRadius: 8, objectFit: 'cover', background: '#000' }}/>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
+                <Button type="button" variant="primary" icon="check" onClick={captureFromCamera}>
+                  {L('التقاط الصورة', 'Capture Photo')}
+                </Button>
+                <Button type="button" variant="secondary" icon="close" onClick={stopCamera}>
+                  {L('إلغاء', 'Cancel')}
+                </Button>
+              </div>
+            </div>
+          )}
 
           {previewUrl && (
             <div style={{ border: '1px solid var(--stone-200)', borderRadius: 12, overflow: 'hidden', background: 'var(--stone-50)', textAlign: 'center', padding: 8 }}>
