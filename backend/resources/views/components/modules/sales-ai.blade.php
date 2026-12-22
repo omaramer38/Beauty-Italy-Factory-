@@ -308,7 +308,7 @@ function SalesAi({ notify }) {
 
           <label style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12, fontWeight: 600 }}>
             {L('المنتج من قاعدة البيانات (اختياري في الوضع اليدوي)', 'ERP Product (optional in manual mode)')}
-            <select value={selectedItemId} onChange={e => handleSelectProduct(e.target.value)} disabled={productsLoading}>
+            <select className="erp-input" value={selectedItemId} onChange={e => handleSelectProduct(e.target.value)} disabled={productsLoading}>
               <option value="">{L('— اختر منتجاً —', '— Select product —')}</option>
               {products.map(p => (
                 <option key={p.id} value={p.id}>
@@ -321,17 +321,17 @@ function SalesAi({ notify }) {
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 160px), 1fr))', gap: 10 }}>
             <label style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12, fontWeight: 600, minWidth: 0 }}>
               {L('كود المنتج (product_id)', 'Product ID')}
-              <input value={productId} onChange={e => setProductId(e.target.value)} placeholder="FG-SERUM-01" disabled={mode === 'erp' && Boolean(selectedItemId)}/>
+              <input className="erp-input" value={productId} onChange={e => setProductId(e.target.value)} placeholder="FG-SERUM-01" disabled={mode === 'erp' && Boolean(selectedItemId)}/>
             </label>
             <label style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12, fontWeight: 600, minWidth: 0 }}>
               {L('الفرع / المخزن (store_id)', 'Store / Plant ID')}
-              <input value={storeId} onChange={e => setStoreId(e.target.value)} placeholder="BEAUTY_ITALY_MAIN"/>
+              <input className="erp-input" value={storeId} onChange={e => setStoreId(e.target.value)} placeholder="BEAUTY_ITALY_MAIN"/>
             </label>
           </div>
 
           <label style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12, fontWeight: 600 }}>
             {L('الرصيد المعتمد الحالي (current_stock)', 'Approved On-Hand Stock')}
-            <input type="number" min="0" step="0.01" value={currentStock} onChange={e => setCurrentStock(e.target.value)} placeholder={L('يُملأ تلقائياً من المخزون', 'Auto-filled from lots')}/>
+            <input className="erp-input" type="number" min="0" step="0.01" value={currentStock} onChange={e => setCurrentStock(e.target.value)} placeholder={L('يُملأ تلقائياً من المخزون', 'Auto-filled from lots')}/>
           </label>
 
           {mode === 'erp' ? (
@@ -360,10 +360,11 @@ function SalesAi({ notify }) {
                 </button>
               </div>
               <textarea
+                className="erp-input"
                 rows={7}
                 value={manualText}
                 onChange={e => setManualText(e.target.value)}
-                style={{ fontFamily: 'monospace', fontSize: 12, direction: 'ltr', textAlign: 'left', padding: 10, borderRadius: 10, border: '1px solid var(--stone-200)' }}
+                style={{ fontFamily: 'monospace', fontSize: 12, direction: 'ltr', textAlign: 'left', padding: 10, borderRadius: 10, resize: 'vertical' }}
               />
             </label>
           )}
