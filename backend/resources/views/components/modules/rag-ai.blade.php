@@ -19,6 +19,7 @@ function RagAssistant({ user, notify }) {
   const [uploadFile, setUploadFile] = useState(null);
   const [uploadMachine, setUploadMachine] = useState('');
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState('');
 
   const chatEndRef = useRef(null);
   const canManageDocs = ['Admin', 'QA Manager', 'R&D Chemist'].includes(user?.role);
@@ -112,7 +113,17 @@ function RagAssistant({ user, notify }) {
     }
   };
 
-  const extractPdfWithPdfJs = async (file) => {
+  const loadTesseract = () => new Promise((resolve, reject) => {
+    if (window.Tesseract) return resolve(window.Tesseract);
+    const script = document.createElement('script');
+    script.src = 'https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js';
+    script.crossOrigin = 'anonymous';
+    script.onload = () => (window.Tesseract ? resolve(window.Tesseract) : reject(new Error('Tesseract failed to initialize')));
+    script.onerror = () => reject(new Error('Could not load OCR engine from CDN'));
+    document.head.appendChild(script);
+  });
+
+  const extractPdfWithPdfJs = async (file, onProgress) => {
     if (!window.pdfjsLib) {
       throw new Error('pdf.js library is not loaded');
     }
@@ -123,17 +134,54 @@ function RagAssistant({ user, notify }) {
     });
     const pdf = await loadingTask.promise;
     const pageParts = [];
+    const scannedPages = [];
+
     for (let i = 1; i <= pdf.numPages; i++) {
+      if (onProgress) onProgress(L(`جاري قراءة صفحة ${i} من ${pdf.numPages}...`, `Reading page ${i} of ${pdf.numPages}...`));
       const page = await pdf.getPage(i);
       const textContent = await page.getTextContent();
       const pageText = (textContent.items || []).map(it => it.str || '').join(' ').replace(/\s+/g, ' ').trim();
-      if (pageText) {
-        pageParts.push(`[Page ${i}]\n${pageText}`);
+      if (pageText && pageText.length >= 15) {
+        pageParts.push({ page: i, text: pageText });
+      } else {
+        scannedPages.push(i);
       }
     }
+
+    // Automatic browser OCR for scanned image-only pages (zero server load, zero quota)
+    if (scannedPages.length > 0) {
+      if (onProgress) onProgress(L('الملف مصوّر (Scan) — جاري تشغيل محرك OCR مجاني في المتصفح...', 'Image-only PDF detected — loading free browser OCR engine...'));
+      const Tesseract = await loadTesseract();
+      const worker = await Tesseract.createWorker('eng+ara');
+      try {
+        for (let idx = 0; idx < scannedPages.length; idx++) {
+          const pageNum = scannedPages[idx];
+          if (onProgress) onProgress(L(`جاري استخراج النص بـ OCR: صفحة ${pageNum} (${idx + 1}/${scannedPages.length})...`, `OCR scanning page ${pageNum} (${idx + 1}/${scannedPages.length})...`));
+          const page = await pdf.getPage(pageNum);
+          const viewport = page.getViewport({ scale: 1.8 });
+          const canvas = document.createElement('canvas');
+          canvas.width = viewport.width;
+          canvas.height = viewport.height;
+          const ctx = canvas.getContext('2d');
+          await page.render({ canvasContext: ctx, viewport }).promise;
+          const ocrResult = await worker.recognize(canvas);
+          const ocrText = (ocrResult?.data?.text || '').replace(/\r\n|\r/g, '\n').trim();
+          if (ocrText.length >= 5) {
+            pageParts.push({ page: pageNum, text: ocrText });
+          }
+          canvas.width = 0;
+          canvas.height = 0;
+        }
+      } finally {
+        await worker.terminate();
+      }
+    }
+
+    pageParts.sort((a, b) => a.page - b.page);
     return {
       numPages: pdf.numPages,
-      text: pageParts.join('\n\n').trim(),
+      ocrUsed: scannedPages.length > 0,
+      text: pageParts.map(p => `[Page ${p.page}]\n${p.text}`).join('\n\n').trim(),
     };
   };
 
@@ -141,28 +189,30 @@ function RagAssistant({ user, notify }) {
     e.preventDefault();
     if (!uploadFile || uploading) return;
     setErrorMsg('');
+    setUploadProgress('');
     setUploading(true);
     try {
       let fileToUpload = uploadFile;
       const lowerName = (uploadFile.name || '').toLowerCase();
 
-      // Automatically extract text & real [Page X] markers from compressed PDFs in the browser using pdf.js
+      // Automatically extract text (with OCR fallback for scanned PDFs) in the browser
       if (lowerName.endsWith('.pdf')) {
         if (!window.pdfjsLib) {
           setErrorMsg(L('مكتبة قراءة PDF غير محمّلة — اعمل Ctrl+Shift+R أو ارفع الملف بصيغة TXT / DOCX.', 'pdf.js is not loaded — press Ctrl+Shift+R or upload as TXT / DOCX.'));
           return;
         }
         try {
-          const pdfRes = await extractPdfWithPdfJs(uploadFile);
-          if (!pdfRes.text || pdfRes.text.length < 15) {
+          const pdfRes = await extractPdfWithPdfJs(uploadFile, (msg) => setUploadProgress(msg));
+          if (!pdfRes.text || pdfRes.text.length < 10) {
             setErrorMsg(L(
-              `تم فحص ${pdfRes.numPages} صفحة لكن هذا الـ PDF عبارة عن صور (Scan) بدون نص قابل للتحديد — حوّله لـ .TXT أو .DOCX باستخدام OCR ثم ارفعه.`,
-              `Scanned ${pdfRes.numPages} page(s) but found no selectable text (image-only PDF). Run OCR and upload as .TXT or .DOCX.`
+              `تم فحص ${pdfRes.numPages} صفحة بالـ OCR لكن لم يتم العثور على نص واضح.`,
+              `Scanned ${pdfRes.numPages} page(s) with OCR but no readable text was found.`
             ));
             return;
           }
           const baseName = uploadFile.name.replace(/\.pdf$/i, '') + '.txt';
           fileToUpload = new File([pdfRes.text], baseName, { type: 'text/plain' });
+          setUploadProgress(L('جاري حفظ وفهرسة النص في قاعدة البيانات...', 'Saving & indexing extracted text...'));
         } catch (pdfErr) {
           setErrorMsg(L(
             `تعذر استخراج النص من PDF (${pdfErr?.message || 'error'}) — جرّب رفعه بصيغة .TXT أو .DOCX.`,
@@ -206,6 +256,7 @@ function RagAssistant({ user, notify }) {
       checkStatus(true);
     } finally {
       setUploading(false);
+      setUploadProgress('');
     }
   };
 
@@ -377,6 +428,11 @@ function RagAssistant({ user, notify }) {
               <Button type="submit" variant="secondary" icon="plus" disabled={uploading || !uploadFile}>
                 {uploading ? L('جاري الرفع والفهرسة...', 'Uploading...') : L('رفع كتالوج جديد', 'Upload Manual')}
               </Button>
+              {uploadProgress && (
+                <div style={{ fontSize: 11, color: 'var(--emerald-dark)', fontWeight: 600 }}>
+                  ⏳ {uploadProgress}
+                </div>
+              )}
             </form>
           )}
 
