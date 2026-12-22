@@ -112,14 +112,46 @@ function RagAssistant({ user, notify }) {
     }
   };
 
+  const extractPdfWithPdfJs = async (file) => {
+    if (!window.pdfjsLib) return null;
+    const arrayBuffer = await file.arrayBuffer();
+    const pdf = await window.pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+    const pageParts = [];
+    for (let i = 1; i <= pdf.numPages; i++) {
+      const page = await pdf.getPage(i);
+      const textContent = await page.getTextContent();
+      const pageText = textContent.items.map(it => it.str || '').join(' ').replace(/\s+/g, ' ').trim();
+      if (pageText) {
+        pageParts.push(`[Page ${i}]\n${pageText}`);
+      }
+    }
+    return pageParts.length > 0 ? pageParts.join('\n\n') : null;
+  };
+
   const handleUpload = async (e) => {
     e.preventDefault();
     if (!uploadFile || uploading) return;
     setErrorMsg('');
     setUploading(true);
     try {
+      let fileToUpload = uploadFile;
+      const lowerName = (uploadFile.name || '').toLowerCase();
+
+      // Automatically extract text & real [Page X] markers from compressed PDFs in the browser using pdf.js
+      if (lowerName.endsWith('.pdf') && window.pdfjsLib) {
+        try {
+          const extracted = await extractPdfWithPdfJs(uploadFile);
+          if (extracted && extracted.trim().length > 20) {
+            const baseName = uploadFile.name.replace(/\.pdf$/i, '') + '.txt';
+            fileToUpload = new File([extracted], baseName, { type: 'text/plain' });
+          }
+        } catch (pdfErr) {
+          console.warn('Browser PDF.js extraction skipped:', pdfErr);
+        }
+      }
+
       const formData = new FormData();
-      formData.append('file', uploadFile);
+      formData.append('file', fileToUpload);
       if (uploadMachine.trim()) formData.append('machine_name', uploadMachine.trim());
 
       const token = window.getAuthToken ? window.getAuthToken() : '';
